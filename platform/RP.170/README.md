@@ -1,4 +1,6 @@
-# Magic Lantern — Canon EOS RP, firmware 1.7.0 (experimental / expérimental)
+# Magic Lantern for EOS RP
+
+Canon EOS RP, firmware 1.7.0 — experimental / expérimental
 
 [English](#english) · [Français](#français)
 
