@@ -24,7 +24,7 @@ Personal Magic Lantern port (based on magiclantern_simplified, `dev` branch) for
 | Rec time limit | 4 h (applied 5 s after power-on) |
 | RAW video | OFF |
 | RAW bit depth | 10-bit |
-| RAW compression | Lossless (locked) |
+| RAW compression | Lossless (first start; your choice is then saved) |
 | H burst rate | Canon (5.0 fps) |
 
 ### Movie menu
@@ -57,7 +57,9 @@ bit-exact). Clips are written to `ML/Mddthhmm.MLV`.
     back to 6.25 fps while the buffer is nearly full.
   - **Bit depth**: 10 / 12 / 14-bit. **10-bit at every power-on.** 10-bit lossless FHD 25p needs about 26–30 MB/s;
     12 and 14-bit are faster than a typical SD card (the clip drops frames or stops). 12-bit is refused in 4K.
-  - **Compression**: locked to **Lossless** (uncompressed RAW only lasted ~2 s before the buffer filled).
+  - **Compression**: **Lossless** (Canon's CRX encoder, bit-exact; editing software cannot read these clips
+    directly: they need converting on a PC to uncompressed MLV first, and that converter is not published here
+    yet) or **OFF** (uncompressed MLV; the FHD buffer fills after about 2 s). The choice is saved.
   - **Buffer full**: *Stop clip* — the first dropped frame ends the clip, with no hole before it; *Skip frames* —
     keeps recording with holes (frame numbers and timestamps show them).
   - **Trigger**: *REC button*, *M-Fn button*, *Custom code*, *Menu only* (default). The RP's button codes are not yet
@@ -112,7 +114,7 @@ Portage personnel de Magic Lantern (base : magiclantern_simplified, branche `dev
 | Rec time limit | 4 h (appliqué 5 s après l'allumage) |
 | RAW video | OFF |
 | Profondeur RAW | 10-bit |
-| Compression RAW | Lossless (verrouillée) |
+| Compression RAW | Lossless (premier démarrage ; ton choix est ensuite enregistré) |
 | H burst rate | Canon (5,0 i/s) |
 
 ### Menu Movie
@@ -148,8 +150,10 @@ lossless des CR3, identique au bit près). Les clips sont écrits dans `ML/Mddth
   - **Bit depth** : 10 / 12 / 14 bits. **10 bits à chaque allumage.** Le FHD 25p 10 bits sans perte demande environ
     26–30 Mo/s ; le 12 et le 14 bits dépassent une carte SD courante (images perdues ou arrêt du clip). Le 12 bits
     est refusé en 4K.
-  - **Compression** : verrouillée en **Lossless** (le RAW non compressé ne tenait que ~2 s avant de remplir la
-    mémoire tampon).
+  - **Compression** : **Lossless** (encodeur CRX de Canon, sans perte ; les logiciels de montage ne lisent pas
+    ces clips directement : il faut d'abord les convertir sur PC en MLV non compressé, convertisseur pas encore publié
+    ici) ou **OFF** (MLV non compressé ; la mémoire tampon FHD est pleine
+    après environ 2 s). Le choix est enregistré.
   - **Buffer full** : *Stop clip* — la première image perdue termine le clip, sans trou avant ; *Skip frames* —
     l'enregistrement continue avec des trous (visibles dans les numéros d'image et les horodatages).
   - **Trigger** : *REC button*, *M-Fn button*, *Custom code*, *Menu only* (par défaut). Les codes des boutons du RP ne

@@ -36,8 +36,8 @@
  * No ROM patch, no property write, no SRM call.
  *
  * Stage 2 (rp-s2.0): Canon's CRX lossless encoder (crx_rp.c, port of the fork's crxtest_r.c recorder API; addresses in
- * rp-port/analyse/raw-port-crx.md "Stage 2"). NOT camera-tested yet. Defaults (Compression OFF) run exactly the stage-1
- * code path.
+ * rp-port/analyse/raw-port-crx.md "Stage 2"). Tested with the RP 1.7.0 camera from Test 9 onward. The Lossless/Compress
+ * developer test remains available independently of RAW video.
  *  - "CRX encode test": one FHD frame M2M-copied (right after a frame-end IRQ) into a shoot_malloc buffer, encoded at
  *    14-bit and again at the Format's depth (10/12-bit through the pack unit in Canon's LSB-first order); every step,
  *    return code, time, the ring list and the algsmgr state go to ML/LOGS/CRXTnn.TXT; each depth is saved as a one-frame
@@ -1627,7 +1627,7 @@ static void rt_task(void *unused)
     if (rt_sync_sel < 0 || rt_sync_sel > SYNC_TIMER) rt_sync_sel = SYNC_AUTO;
     if (rv_frame < 0 || rv_frame > 1) rv_frame = 0;
     if (rv_bpp_sel < 0 || rv_bpp_sel > 2) rv_bpp_sel = 0;
-    rv_comp = 0;                        /* stage 4.2: Compression locked to Lossless (uncompressed removed from the menu) */
+    if (rv_comp < 0 || rv_comp > 1) rv_comp = 0;
     int full;
     uint32_t crop_w, crop_h;
     int dur_s;
@@ -2720,7 +2720,7 @@ static MENU_UPDATE_FUNC(cx_update)
 
 static MENU_UPDATE_FUNC(rt_crx_update)
 {
-    if (rt_crx_sel) MENU_SET_WARNING(MENU_WARN_INFO, "Lossless: not camera-tested yet. Run CRX encode test first; restart the camera after a TIMEOUT.");
+    if (rt_crx_sel) MENU_SET_WARNING(MENU_WARN_INFO, "Lossless: camera-tested. Run CRX encode test if needed; restart the camera after a TIMEOUT.");
 }
 
 static MENU_SELECT_FUNC(ms_select)
@@ -2882,8 +2882,10 @@ static MENU_UPDATE_FUNC(rv_bpp_update)
 
 static MENU_UPDATE_FUNC(rv_comp_update)
 {
-    rv_comp = 0;
-    MENU_SET_VALUE("Lossless (locked)");
+    if (!rv_comp)
+        MENU_SET_WARNING(MENU_WARN_INFO, "Canon CRX lossless: MLV clips, bit-exact encoder.");
+    else
+        MENU_SET_WARNING(MENU_WARN_ADVICE, "Uncompressed RAW fills the FHD buffer in about 2 s.");
 }
 
 static MENU_UPDATE_FUNC(rv_trig_update)
@@ -2940,10 +2942,12 @@ static struct menu_entry rv_menu[] =
             },
             {
                 .name    = "Compression",
+                .priv    = &rv_comp,
+                .max     = 1,
+                .choices = CHOICES("Lossless", "OFF"),
                 .update  = rv_comp_update,
-                .icon_type = IT_ALWAYS_ON,
                 .help    = "Lossless: Canon's CRX encoder (bit-exact). PC: outils/crx/crx2mlv.py clip.MLV (parts automatic).",
-                .help2   = "Locked to Lossless (uncompressed: a ~2 s burst only, removed).",
+                .help2   = "OFF: uncompressed MLV/BIN capture. The FHD buffer fills after about 2 s.",
             },
             {
                 .name    = "Buffer full",
