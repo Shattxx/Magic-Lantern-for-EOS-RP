@@ -24,7 +24,7 @@ Personal Magic Lantern port (based on magiclantern_simplified, `dev` branch) for
 | Rec time limit | 4 h (applied 5 s after power-on) |
 | RAW video | OFF |
 | RAW bit depth | 10-bit |
-| RAW compression | Lossless (first start; your choice is then saved) |
+| RAW compression | Lossless (locked) |
 | H burst rate | Canon (5.0 fps) |
 
 ### Movie menu
@@ -57,9 +57,8 @@ bit-exact). Clips are written to `ML/Mddthhmm.MLV`.
     back to 6.25 fps while the buffer is nearly full.
   - **Bit depth**: 10 / 12 / 14-bit. **10-bit at every power-on.** 10-bit lossless FHD 25p needs about 26–30 MB/s;
     12 and 14-bit are faster than a typical SD card (the clip drops frames or stops). 12-bit is refused in 4K.
-  - **Compression**: **Lossless** (Canon's CRX encoder, bit-exact; editing software cannot read these clips
-    directly: they need converting on a PC to uncompressed MLV first, and that converter is not published here
-    yet) or **OFF** (uncompressed MLV; the FHD buffer fills after about 2 s). The choice is saved.
+  - **Compression**: locked to **Lossless** (Canon's CRX encoder, bit-exact). Uncompressed RAW only lasted about
+    2 s before the buffer filled.
   - **Buffer full**: *Stop clip* — the first dropped frame ends the clip, with no hole before it; *Skip frames* —
     keeps recording with holes (frame numbers and timestamps show them).
   - **Trigger**: *REC button*, *M-Fn button*, *Custom code*, *Menu only* (default). The RP's button codes are not yet
@@ -69,7 +68,8 @@ bit-exact). Clips are written to `ML/Mddthhmm.MLV`.
     Trigger. Log in `ML/LOGS/RAWVnn.TXT`.
   - **Key log**: diagnostic, records every GUI event code for 20 s to `ML/LOGS/KEYS.TXT` (events still reach Canon).
 - On screen while recording: elapsed time, buffer fill (red from 50 %) and write rate in MB/s.
-- Lossless clips need a CRX → MLV decoder on the PC (not included here) before MLV App can read them.
+- Editing software and MLV App cannot read lossless clips directly. To watch them, grade them and export MP4 on a
+  Windows PC, use the [CRX viewer](tools/crx-viewer/README.md) (ready-to-use package in the releases).
 
 #### RAW rec test (RP)
 Developer test of the RAW capture chain (fixed length, not a recorder): Duration, Crop, Format, Compression, Sync,
@@ -114,7 +114,7 @@ Portage personnel de Magic Lantern (base : magiclantern_simplified, branche `dev
 | Rec time limit | 4 h (appliqué 5 s après l'allumage) |
 | RAW video | OFF |
 | Profondeur RAW | 10-bit |
-| Compression RAW | Lossless (premier démarrage ; ton choix est ensuite enregistré) |
+| Compression RAW | Lossless (verrouillée) |
 | H burst rate | Canon (5,0 i/s) |
 
 ### Menu Movie
@@ -150,10 +150,8 @@ lossless des CR3, identique au bit près). Les clips sont écrits dans `ML/Mddth
   - **Bit depth** : 10 / 12 / 14 bits. **10 bits à chaque allumage.** Le FHD 25p 10 bits sans perte demande environ
     26–30 Mo/s ; le 12 et le 14 bits dépassent une carte SD courante (images perdues ou arrêt du clip). Le 12 bits
     est refusé en 4K.
-  - **Compression** : **Lossless** (encodeur CRX de Canon, sans perte ; les logiciels de montage ne lisent pas
-    ces clips directement : il faut d'abord les convertir sur PC en MLV non compressé, convertisseur pas encore publié
-    ici) ou **OFF** (MLV non compressé ; la mémoire tampon FHD est pleine
-    après environ 2 s). Le choix est enregistré.
+  - **Compression** : verrouillée en **Lossless** (encodeur CRX de Canon, sans perte). Le RAW non compressé ne
+    tenait qu'environ 2 s avant de remplir la mémoire tampon.
   - **Buffer full** : *Stop clip* — la première image perdue termine le clip, sans trou avant ; *Skip frames* —
     l'enregistrement continue avec des trous (visibles dans les numéros d'image et les horodatages).
   - **Trigger** : *REC button*, *M-Fn button*, *Custom code*, *Menu only* (par défaut). Les codes des boutons du RP ne
@@ -164,7 +162,9 @@ lossless des CR3, identique au bit près). Les clips sont écrits dans `ML/Mddth
   - **Key log** : diagnostic, enregistre tous les codes d'événements pendant 20 s dans `ML/LOGS/KEYS.TXT` (les
     événements arrivent toujours à Canon).
 - À l'écran pendant l'enregistrement : durée, remplissage de la mémoire tampon (rouge dès 50 %) et débit d'écriture en Mo/s.
-- Les clips lossless doivent passer par un décodeur CRX → MLV sur PC (non inclus ici) avant d'être lus par MLV App.
+- Les logiciels de montage et MLV App ne lisent pas directement les clips lossless. Pour les regarder, les étalonner
+  et les exporter en MP4 sur un PC Windows, utilisez le [lecteur CRX](tools/crx-viewer/README.md) (paquet prêt à
+  l'emploi dans les releases).
 
 #### RAW rec test (RP)
 Test développeur de la chaîne de capture RAW (durée fixe, ce n'est pas un enregistreur) : Duration, Crop, Format,
@@ -215,6 +215,7 @@ activé sur l'appareil, comme pour les autres appareils DIGIC 8.
 - `src/fw-signature.h`: firmware 1.7.0 signature / signature du firmware 1.7.0.
 - `src/gui.c`: weak hook / point d'entrée faible `handle_gui_event_early()` (RAW video trigger / déclencheur RAW).
 - `src/menu.c`, `src/bmp.c`: menu redraw under / redessin du menu sous `BMP_LOCK` (no flicker / sans clignotement).
+- `tools/crx-viewer/`: CRX MLV viewer for Windows (Python) / lecteur CRX MLV pour Windows (Python).
 
 ### Canon files / Fichiers Canon
 

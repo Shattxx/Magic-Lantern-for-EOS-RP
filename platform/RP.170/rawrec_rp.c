@@ -1627,7 +1627,7 @@ static void rt_task(void *unused)
     if (rt_sync_sel < 0 || rt_sync_sel > SYNC_TIMER) rt_sync_sel = SYNC_AUTO;
     if (rv_frame < 0 || rv_frame > 1) rv_frame = 0;
     if (rv_bpp_sel < 0 || rv_bpp_sel > 2) rv_bpp_sel = 0;
-    if (rv_comp < 0 || rv_comp > 1) rv_comp = 0;
+    rv_comp = 0;                        /* Compression locked to Lossless (uncompressed removed from the menu) */
     int full;
     uint32_t crop_w, crop_h;
     int dur_s;
@@ -2882,10 +2882,8 @@ static MENU_UPDATE_FUNC(rv_bpp_update)
 
 static MENU_UPDATE_FUNC(rv_comp_update)
 {
-    if (!rv_comp)
-        MENU_SET_WARNING(MENU_WARN_INFO, "Canon CRX lossless: MLV clips, bit-exact encoder.");
-    else
-        MENU_SET_WARNING(MENU_WARN_ADVICE, "Uncompressed RAW fills the FHD buffer in about 2 s.");
+    rv_comp = 0;
+    MENU_SET_VALUE("Lossless (locked)");
 }
 
 static MENU_UPDATE_FUNC(rv_trig_update)
@@ -2942,12 +2940,10 @@ static struct menu_entry rv_menu[] =
             },
             {
                 .name    = "Compression",
-                .priv    = &rv_comp,
-                .max     = 1,
-                .choices = CHOICES("Lossless", "OFF"),
                 .update  = rv_comp_update,
+                .icon_type = IT_ALWAYS_ON,
                 .help    = "Lossless: Canon's CRX encoder (bit-exact). PC: outils/crx/crx2mlv.py clip.MLV (parts automatic).",
-                .help2   = "OFF: uncompressed MLV/BIN capture. The FHD buffer fills after about 2 s.",
+                .help2   = "Locked to Lossless (uncompressed: a ~2 s burst only, removed).",
             },
             {
                 .name    = "Buffer full",
