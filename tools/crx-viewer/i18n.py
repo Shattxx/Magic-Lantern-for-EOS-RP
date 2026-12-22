@@ -20,15 +20,15 @@ def settings_path():
     return Path(base) / "CRX-Viewer" / "settings.json"
 
 
-def _saved_language():
+def load_setting(name, default=None):
     try:
-        return json.loads(settings_path().read_text(encoding="utf-8")).get("language")
+        return json.loads(settings_path().read_text(encoding="utf-8")).get(name, default)
     except (OSError, ValueError, AttributeError):
-        return None
+        return default
 
 
-def save_language(code):
-    """Remember the language for the next start of the viewer."""
+def save_setting(name, value):
+    """Remember a choice for the next starts of the viewer."""
     path = settings_path()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -36,9 +36,17 @@ def save_language(code):
             data = {}
     except (OSError, ValueError):
         data = {}
-    data["language"] = code
+    data[name] = value
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _saved_language():
+    return load_setting("language")
+
+
+def save_language(code):
+    save_setting("language", code)
 
 
 def _system_language():
@@ -85,6 +93,68 @@ def tr(text, **values):
 
 TRANSLATIONS = {
     "en": {
+        "Aperçu calculé par la carte graphique": "Preview on the graphics card",
+        "Aperçu en pleine résolution ({device}) — le clip original n’est pas modifié.":
+            "Full-resolution preview ({device}) — the original clip is not modified.",
+        "OpenGL 3.3 indisponible : l’aperçu reste calculé par le processeur.":
+            "OpenGL 3.3 is not available: the preview stays on the processor.",
+        "La carte graphique ne répond plus : l’aperçu repasse sur le processeur. {error}":
+            "The graphics card stopped responding: the preview is back on the processor. {error}",
+        "Préparer les images en arrière-plan": "Prepare frames in the background",
+        "Trait vert : images déjà prêtes en mémoire, lues à pleine vitesse.":
+            "Green line: frames ready in memory, played at full speed.",
+        "Double-clic : revenir à la valeur d’origine": "Double-click: back to the default value",
+        "Rendu": "Rendering",
+        "Balance des blancs": "White balance",
+        "Lumière": "Light",
+        "Intensité des couleurs": "Colour intensity",
+        "Réduction du bruit": "Noise reduction",
+        "Méthode :": "Method:",
+        "Netteté et clarté": "Sharpness and clarity",
+        "Appareil et objectif": "Camera and lens",
+        "Correction optique": "Lens correction",
+        "Base de profils Lensfun": "Lensfun profile database",
+        "Fichier": "File",
+        "Ouvrir un clip…": "Open clip…",
+        "Enregistrer l’image affichée…": "Save displayed frame…",
+        "Quitter": "Quit",
+        "Lecture": "Playback",
+        "Lecture / pause": "Play / pause",
+        "Image précédente": "Previous frame",
+        "Image suivante": "Next frame",
+        "Début du clip": "Start of clip",
+        "Fin du clip": "End of clip",
+        "Charger une LUT…": "Load a LUT…",
+        "Retirer la LUT": "Remove LUT",
+        "Affichage": "View",
+        "Plein écran": "Full screen",
+        "Préférences": "Preferences",
+        "Informations": "Information",
+        "Traitement du RAW": "RAW processing",
+        "Charger…": "Load…",
+        "Format vidéo": "Video format",
+        "Taille de l’image": "Frame size",
+        "Vidéo exportée :": "Exported video:",
+        "Position (heures:minutes:secondes:images)": "Position (hours:minutes:seconds:frames)",
+        "Durée du clip": "Clip duration",
+        "{width}×{height} · {fps:g} images/s": "{width}×{height} · {fps:g} fps",
+        "Clip": "Clip",
+        "Objectif": "Lens",
+        "Export": "Export",
+        "Page Clip": "Clip page",
+        "Page Couleur": "Colour page",
+        "Page Objectif": "Lens page",
+        "Page Export": "Export page",
+        "Fichier :": "File:",
+        "Format :": "Format:",
+        "Durée :": "Duration:",
+        "Objectif :": "Lens:",
+        "Prise de vue :": "Shooting:",
+        "{duration} ({count} images)": "{duration} ({count} frames)",
+        "Température (K)": "Temperature (K)",
+        "Teinte vert / magenta": "Tint green / magenta",
+        "Intensité": "Strength",
+        "Clarté": "Clarity",
         # Colours of the HSL tab
         "Rouge": "Red",
         "Jaune": "Yellow",
@@ -153,8 +223,6 @@ TRANSLATIONS = {
             "or choose the CPU or Intel Quick Sync encoder.\n\n",
         # Grade panel
         "Exposition (EV)": "Exposure (EV)",
-        "Température de la lumière (K)": "Light colour temperature (K)",
-        "Teinte vert ↔ magenta": "Tint green ↔ magenta",
         "Contraste": "Contrast",
         "Hautes lumières": "Highlights",
         "Ombres": "Shadows",
@@ -166,7 +234,6 @@ TRANSLATIONS = {
         "Base": "Basic",
         "Open Image Denoise (IA)": "Open Image Denoise (AI)",
         "Filtre simple": "Simple filter",
-        "Réduction du bruit :": "Noise reduction:",
         "Rapide": "Fast",
         "Équilibrée": "Balanced",
         "Haute": "High",
@@ -177,8 +244,6 @@ TRANSLATIONS = {
             "On an NVIDIA GPU a 4K frame takes about 0.1 s in Fast, 0.13 s in "
             "Balanced and 0.7 s in High.",
         "Qualité à l'export :": "Export quality:",
-        "Intensité de la réduction du bruit": "Noise reduction strength",
-        "Clarté / microcontraste": "Clarity / micro-contrast",
         "Netteté": "Sharpening",
         "Détails": "Detail",
         "Courbe de tonalité — cliquer pour ajouter, déplacer pour régler, "
@@ -200,9 +265,7 @@ TRANSLATIONS = {
         "HSL / Virage": "HSL / Toning",
         "Réinitialiser tous les réglages": "Reset all settings",
         # Lens correction panel
-        "Correction optique — profils Lensfun": "Lens correction — Lensfun profiles",
         "Aucun clip": "No clip",
-        "Métadonnées :": "Metadata:",
         "Appareil :": "Camera:",
         "Afficher aussi les objectifs non compatibles (adaptateurs)":
             "Also show lenses for other mounts (adapters)",
@@ -264,10 +327,7 @@ TRANSLATIONS = {
         "Open Image Denoise prêt sur : {device}.": "Open Image Denoise ready on: {device}.",
         # Main window
         "Lecteur CRX MLV — EOS RP": "CRX MLV viewer — EOS RP",
-        "Ouvrir MLV…": "Open MLV…",
-        "Enregistrer l’aperçu…": "Save preview…",
         "LUT : ": "LUT: ",
-        "Charger .cube…": "Load .cube…",
         "Aucune": "None",
         "Retirer": "Remove",
         "Corriger les pixels morts/chauds": "Fix dead/hot pixels",
@@ -275,23 +335,38 @@ TRANSLATIONS = {
         "défectueux du capteur) et les pixels chauds fixes du clip.":
             "Replaces the photosites the camera sets to zero (the sensor's defect map) "
             "and the fixed hot pixels of the clip.",
+        "Fusion HDR": "HDR merge",
+        "Clip filmé en RAW pendant le mode HDR movie : assemble chaque image normale "
+        "avec l’image sous-exposée qui la suit. La vidéo a deux fois moins d’images "
+        "(25p pour un capteur à 50 images/s).":
+            "Clip recorded in RAW during the HDR movie mode: merges each normal frame with "
+            "the under-exposed frame after it. The video has half as many frames (25p for a "
+            "sensor running at 50 fps).",
+        "Rec.709 (couleurs calibrées RP)": "Rec.709 (calibrated RP colours)",
         "Codec : ": "Codec: ",
+        "Taille : ": "Size: ",
+        "Du clip": "Same as clip",
+        "Netteté 4K : ": "4K sharpness: ",
+        "4K : vidéo agrandie à 3840 pixels de large, la hauteur suit le format du clip "
+        "(1920x800 donne 3840x1600). Utile pour YouTube ou un montage 4K ; "
+        "l’agrandissement n’ajoute pas de détail réel.":
+            "4K: video enlarged to 3840 pixels wide, the height follows the clip "
+            "(1920x800 gives 3840x1600). Useful for YouTube or a 4K edit; "
+            "enlarging adds no real detail.",
+        "Netteté ajoutée après l’agrandissement en 4K ; 0 pour aucune. "
+        "Elle n’apparaît pas dans l’aperçu.":
+            "Sharpness added after enlarging to 4K; 0 for none. "
+            "Not shown in the preview.",
         "Encodeur : ": "Encoder: ",
-        "Exporter MP4…": "Export MP4…",
-        "Plein écran (F11)": "Full screen (F11)",
+        "Exporter la vidéo…": "Export video…",
         "Quitter le plein écran": "Leave full screen",
         "Choisir ffmpeg.exe…": "Choose ffmpeg.exe…",
         "FFmpeg non configuré": "FFmpeg not configured",
-        "Langue : ": "Language: ",
         "Langue": "Language",
         "La langue choisie s’appliquera au prochain démarrage du lecteur.":
             "The chosen language will apply the next time the viewer starts.",
         "Aucun clip ouvert": "No clip open",
         "Ouvre un clip MLV CRX pour afficher une image.": "Open a CRX MLV clip to show a frame.",
-        "◀ Image précédente": "◀ Previous frame",
-        "Lire ▶": "Play ▶",
-        "Pause ⏸": "Pause ⏸",
-        "Image suivante ▶": "Next frame ▶",
         "Prêt — raccourcis : ← / →, espace, Ctrl+O": "Ready — shortcuts: ← / →, space, Ctrl+O",
         "Ouvrir un clip CRX MLV": "Open a CRX MLV clip",
         "Clips MLV (*.MLV);;Tous les fichiers (*)": "MLV clips (*.MLV);;All files (*)",
@@ -360,5 +435,26 @@ TRANSLATIONS = {
         "Aperçu PNG enregistré : {path}": "PNG preview saved: {path}",
         "Attends la fin de l’export avant de fermer l’application.":
             "Wait for the export to finish before closing the viewer.",
+        "Canon Log 3": "Canon Log 3",
+        "Une courbe log en 8 bits fait apparaître des cassures dans les dégradés "
+        "à l’étalonnage. Choisis H.265 10 bits ou ProRes 422 HQ.":
+            "An 8-bit log curve shows banding in gradients once graded. "
+            "Choose H.265 10-bit or ProRes 422 HQ.",
+        "Vidéo QuickTime (*.mov)": "QuickTime video (*.mov)",
+        "ProRes 422 HQ (.mov) est le plus confortable à étalonner dans DaVinci "
+        "Resolve ; il est toujours encodé par le processeur.":
+            "ProRes 422 HQ (.mov) is the easiest to grade in DaVinci Resolve; "
+            "it is always encoded on the CPU.",
+        "Rec.709 (image finie)": "Rec.709 (finished image)",
+        "Canon Log 3 · Cinema Gamut": "Canon Log 3 · Cinema Gamut",
+        "Profil de sortie :": "Output profile:",
+        "Canon Log 3 : image plate qui garde toute la dynamique du RAW, à étalonner "
+        "ensuite (DaVinci Resolve : Canon Cinema Gamut / Canon Log 3, ou LUT Canon). "
+        "Seuls l’exposition, la balance des blancs, la réduction du bruit, la netteté "
+        "et la correction optique s’appliquent ; la LUT chargée est ignorée.":
+            "Canon Log 3: a flat image that keeps the whole RAW dynamic range, to be graded "
+            "afterwards (DaVinci Resolve: Canon Cinema Gamut / Canon Log 3, or a Canon LUT). "
+            "Only exposure, white balance, noise reduction, sharpening and lens correction "
+            "apply; the loaded LUT is ignored.",
     },
 }

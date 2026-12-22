@@ -7,27 +7,41 @@ import time
 import unittest
 from pathlib import Path
 
+from types import SimpleNamespace
+from unittest.mock import patch
 import numpy as np
 
+import gpu_preview
 import i18n
 
 i18n.set_language("fr")  # messages checked below are the French source strings
 
+import hdr_merge
+import lecteur_crx
 from lecteur_crx import (
+    CAMERA_GAINS,
+    REC709_FROM_CAMERA,
     CrxMlv,
     ExportCancelled,
+    Frame,
     GradeSettings,
     Lut3D,
     _communicate_cancellable,
     _prefetch_export_frames,
     apply_grade,
+    CINEMA_GAMUT_FROM_CAMERA,
+    CODEC_PRORES,
+    _white_balance_gains,
     build_ffmpeg_command,
+    canon_log3,
     develop_raw,
     estimate_white_balance,
     find_hot_pixels,
     repair_defects,
+    _cache_frame_count,
     _export_decode_worker_count,
     _preview_worker_count,
+    gpu_look,
     preview_bayer,
 )
 from lensfun_optics import LensDatabase, OpticalCorrection, apply_optical_correction
@@ -75,9 +89,15 @@ class LutTests(unittest.TestCase):
 
 class ExportTests(unittest.TestCase):
     def test_preview_worker_count_is_bounded_for_playback(self):
-        self.assertEqual(_preview_worker_count(24), 4)
+        self.assertEqual(_preview_worker_count(24), 10)
         self.assertEqual(_preview_worker_count(4), 2)
         self.assertEqual(_preview_worker_count(2), 1)
+
+    def test_cache_size_follows_free_memory(self):
+        gib = 1024 ** 3
+        self.assertEqual(_cache_frame_count(1920, 800, 64 * gib), 762)
+        self.assertLess(_cache_frame_count(1920, 800, 2 * gib), 210)
+        self.assertEqual(_cache_frame_count(6240, 4160, gib // 4), 8)
 
     def test_export_worker_count_respects_cpu_memory_and_limit(self):
         gib = 1024 ** 3
@@ -310,6 +330,262 @@ class ExportTests(unittest.TestCase):
                 self.assertEqual(command[command.index("-preset") + 1], "p1")
 
 
+class CanonLog3Tests(unittest.TestCase):
+    def test_curve_matches_canon_reference_points(self):
+        # colour-science: log_encoding_CanonLog3(0.18) * 100 = 34.34 (legal 10-bit code / 1023)
+        grey = float(canon_log3(0.18))
+        self.assertAlmostEqual((grey * 876 + 64) / 1023 * 100, 34.34, places=2)
+        self.assertAlmostEqual(float(canon_log3(0.0)) * 876 + 64, 128.0, places=3)
+        edge = 0.014 * 0.9
+        self.assertAlmostEqual(float(canon_log3(edge - 1e-7)), float(canon_log3(edge + 1e-7)), places=5)
+        self.assertAlmostEqual(float(canon_log3(-edge - 1e-7)), float(canon_log3(-edge + 1e-7)), places=5)
+        values = canon_log3(np.linspace(0, 16, 1000))
+        self.assertTrue(np.all(np.diff(values) > 0))
+
+    def test_cinema_gamut_matrix_keeps_neutral(self):
+        np.testing.assert_allclose(CINEMA_GAMUT_FROM_CAMERA @ np.ones(3), np.ones(3), atol=1e-5)
+
+    def grey_raw(self, level, black=64, white=1023):
+        span = white - black
+        gains = np.array((2.0, 1.0, 1.6)) * _white_balance_gains(6500.0, 0.0)
+        r, g, b = (level / gains) * span + black
+        raw = np.empty((16, 16), np.float32)
+        raw[0::2, 0::2], raw[0::2, 1::2], raw[1::2, 0::2], raw[1::2, 1::2] = r, g, g, b
+        return np.round(raw).astype(np.uint16)
+
+    def test_middle_grey_lands_on_the_canon_log3_grey(self):
+        grade = GradeSettings(output_profile="clog3")
+        rgb = develop_raw(self.grey_raw(0.18, 0, 16383), 0, 16383, output_bits=16, grade=grade)
+        expected = float(canon_log3(0.18)) * 65535
+        self.assertLess(np.abs(rgb[4:-4, 4:-4].astype(np.float64) - expected).max(), 0.002 * 65535)
+
+    def test_log_keeps_highlights_that_rec709_clips(self):
+        raw = self.grey_raw(0.9)
+        log2 = develop_raw(raw, 64, 1023, output_bits=16,
+                           grade=GradeSettings(output_profile="clog3", exposure=2))
+        log3 = develop_raw(raw, 64, 1023, output_bits=16,
+                           grade=GradeSettings(output_profile="clog3", exposure=3))
+        rec = develop_raw(raw, 64, 1023, output_bits=16, grade=GradeSettings(exposure=2))
+        self.assertEqual(int(rec[8, 8, 1]), 65535)
+        self.assertLess(int(log2[8, 8, 1]), int(log3[8, 8, 1]))
+        self.assertLess(int(log3[8, 8, 1]), 65535)
+
+    def test_log_ignores_colour_tools_and_lut(self):
+        raw = self.grey_raw(0.3)
+        plain = develop_raw(raw, 64, 1023, output_bits=16, grade=GradeSettings(output_profile="clog3"))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "invert.cube"
+            path.write_text("LUT_1D_SIZE 2\n1 1 1\n0 0 0\n", encoding="ascii")
+            graded = develop_raw(
+                raw, 64, 1023, lut=Lut3D(path), output_bits=16,
+                grade=GradeSettings(output_profile="clog3", saturation=0, contrast=2,
+                                    curve=((0, 0), (0.5, 0.8), (1, 1))),
+            )
+        np.testing.assert_array_equal(plain, graded)
+
+    def test_4k_export_follows_the_shape_of_the_clip(self):
+        self.assertEqual(lecteur_crx.upscaled_size(1920, 800), (3840, 1600))
+        self.assertEqual(lecteur_crx.upscaled_size(1920, 1080), (3840, 2160))
+        self.assertEqual(lecteur_crx.upscaled_size(5120, 2160), (5120, 2160))
+        width, height = lecteur_crx.upscaled_size(1504, 846)
+        self.assertEqual((width, height % 2), (3840, 0))
+        self.assertAlmostEqual(width / height, 1504 / 846, delta=0.003)
+
+        def filters(codec, backend, upscale, width=1920):
+            command, _, _ = build_ffmpeg_command(
+                "ffmpeg.exe", "output.mp4", width, 800, 25.0, codec, backend, upscale=upscale,
+            )
+            return command[command.index("-vf") + 1] if "-vf" in command else None
+
+        cpu = "CPU (libx264/libx265)"
+        self.assertIsNone(filters("H.265 · 10-bit", cpu, None))
+        self.assertIsNone(filters("H.265 · 10-bit", cpu, 25, width=3840))
+        self.assertNotIn("unsharp", filters("H.265 · 10-bit", cpu, 0))
+        full = filters("H.265 · 10-bit", "Intel Quick Sync", 40)
+        for part in ("scale=3840:1600", "lanczos", "bt709", "format=yuv420p10le", "unsharp=5:5:0.600"):
+            self.assertIn(part, full)
+        self.assertIn("format=yuv422p10le", filters(CODEC_PRORES, cpu, 25))
+
+    def test_ffmpeg_command_for_prores_and_log(self):
+        command, encoder, input_pix_fmt = build_ffmpeg_command(
+            "ffmpeg.exe", "output.mov", 1920, 1080, 25.0, CODEC_PRORES, "NVIDIA NVENC", log=True,
+        )
+        self.assertEqual(encoder, "prores_ks")
+        self.assertEqual(input_pix_fmt, "rgb48le")
+        self.assertEqual(command[command.index("-pix_fmt") + 1], "yuv422p10le")
+        self.assertEqual(command[command.index("-profile:v") + 1], "3")
+        self.assertNotIn("-color_trc", command)
+        self.assertNotIn("-color_primaries", command)
+        command, _, _ = build_ffmpeg_command(
+            "ffmpeg.exe", "output.mp4", 1920, 1080, 25.0, "H.265 · 10-bit", "CPU (libx264/libx265)",
+        )
+        self.assertEqual(command[command.index("-color_trc") + 1], "bt709")
+
+
+class HdrMergeTests(unittest.TestCase):
+    BLACK, WHITE, RATIO = 128, 1018, 4.0
+
+    class Reader:
+        """Alternating clip made of a synthetic scene; numbers can miss some frames."""
+
+        def __init__(self, scene, ratio, numbers, fps=50.0, first_normal=0, gain_from=10**6):
+            self.black, self.white, self.fps, self.headroom = 128, 1018, fps, 1.0
+            self.scene, self.ratio, self.first = scene, ratio, first_normal
+            self.gain_from = gain_from      # sensor gain halved from this frame number on
+            self.height, self.width = scene.shape
+            size = scene.size // 8
+            self.frames = [
+                Frame(0, 0, 3 * size if n < gain_from else 2 * size, n, n * 20000) for n in numbers
+            ]
+            self.repair_defects = False
+            self.defect_frames = None
+
+        def _decode_raw(self, index, cancel_event=None):
+            number = self.frames[index].number
+            light = self.scene if number % 2 == self.first else self.scene / self.ratio
+            light = light / 2 if number >= self.gain_from else light
+            noise = np.random.default_rng(number).normal(0, 1, self.scene.shape)
+            raw = np.clip(np.rint(self.black + light + noise), 0, 1023)
+            return raw.astype(np.uint16), 10, 0
+
+        decode = _decode_raw
+
+    def scene(self, height=160, width=240):
+        rng = np.random.default_rng(1)
+        cells = np.kron(rng.uniform(40, 700, (height // 16, width // 16)), np.ones((16, 16)))
+        cells[32:80, 48:128] = 2400.0     # a window: beyond the normal exposure
+        return cells.astype(np.float32)
+
+    def test_detects_only_alternating_clips(self):
+        scene = self.scene()
+        ratio, parity = hdr_merge.detect_hdr(self.Reader(scene, 4.0, range(60)))
+        self.assertAlmostEqual(ratio, 4.0, delta=0.12)
+        self.assertEqual(parity, 0)
+        self.assertEqual(hdr_merge.detect_hdr(self.Reader(scene, 4.0, range(60), first_normal=1))[1], 1)
+        self.assertIsNone(hdr_merge.detect_hdr(self.Reader(scene, 1.0, range(60))))
+        self.assertIsNone(hdr_merge.detect_hdr(self.Reader(scene, 4.0, range(60), fps=25.0)))
+
+    def test_pairs_survive_dropped_frames(self):
+        reader = self.Reader(self.scene(), 4.0, [0, 1, 2, 4, 5, 7, 8, 11, 12])
+        merged = hdr_merge.HdrMlv(reader, 4.0, 0, CAMERA_GAINS)
+        self.assertEqual(merged.fps, 25.0)
+        numbers = [(reader.frames[a].number, None if b is None else reader.frames[b].number)
+                   for a, b in merged._pairs]
+        self.assertEqual(numbers, [(0, 1), (2, 1), (4, 5), (8, 7), (12, 11)])
+
+    def test_smooths_the_steps_of_the_automatic_gain(self):
+        scene = self.scene()
+        reader = self.Reader(scene, 4.0, range(40), gain_from=21)   # 21: under-exposed frame
+        merged = hdr_merge.HdrMlv(reader, 4.0, 0, CAMERA_GAINS)
+        self.assertEqual([k for k, _ in merged.gain_steps], [10])
+        self.assertAlmostEqual(merged.gain_steps[0][1], -1.0, delta=0.05)
+        dark = scene < 400
+        dark[24:90, 40:136] = False
+        levels = [merged.decode(k)[0].astype(np.float32) / 8 - 128 for k in range(8, 14)]
+        means = np.array([(level[dark].mean(), level[40:72, 56:120].mean()) for level in levels])
+        # Neither the room nor the window jumps, even in the pair recorded across the step.
+        self.assertLess((means.max(0) / means.min(0)).max(), 1.03)
+
+    def test_black_level_of_truncated_values(self):
+        reader = self.Reader(self.scene(), 4.0, range(4))
+        self.assertEqual(hdr_merge.true_black(reader), 128)
+        reader.bpp = 10
+        rng = np.random.default_rng(3)
+        deep = 2048 + rng.uniform(0, 200, 200000)     # 14-bit values, cut to 10 bits
+        light = np.floor(deep.astype(int) / 16) - hdr_merge.true_black(reader)
+        self.assertAlmostEqual(float(light.mean()), 100 / 16, delta=0.05)
+
+    def test_plain_clip_has_no_gain_step(self):
+        reader = self.Reader(self.scene(), 4.0, range(40))
+        self.assertEqual(hdr_merge.HdrMlv(reader, 4.0, 0, CAMERA_GAINS).gain_steps, [])
+
+    def test_recovers_highlights_and_keeps_the_rest(self):
+        scene = self.scene()
+        reader = self.Reader(scene, 4.0, range(4))
+        merged = hdr_merge.HdrMlv(reader, 4.0, 0, CAMERA_GAINS).decode(0)[0].astype(np.float32) / 8 - 128
+        window = merged[40:72, 56:120]
+        self.assertAlmostEqual(float(window.mean()), 2400.0, delta=25.0)
+        dark = scene < 450
+        dark[24:90, 40:136] = False
+        normal = reader._decode_raw(0)[0].astype(np.float32) - 128
+        self.assertLess(np.abs(merged - normal)[dark].max(), 60)
+        self.assertAlmostEqual(float(merged[dark].mean()), float(scene[dark].mean()), delta=4.0)
+
+    def test_aligns_a_moving_camera(self):
+        rng = np.random.default_rng(2)
+        big = np.kron(rng.uniform(40, 700, (40, 50)), np.ones((8, 8))).astype(np.float32)
+        normal, under = big[20:276, 20:372], big[24:280, 32:384]    # 2 cells down, 6 right
+        dy, dx = hdr_merge.find_shift(normal, under, 890.0)
+        self.assertAlmostEqual(dy, -2.0, delta=0.3)
+        self.assertAlmostEqual(dx, -6.0, delta=0.3)
+        back = hdr_merge.shift_mosaic(under, dy, dx)
+        self.assertLess(np.abs(back - normal)[20:-20, 20:-20].mean(), 8.0)
+
+    def test_moving_object_leaves_white_not_a_dark_ghost(self):
+        normal = np.full((64, 64), 1018, np.uint16)
+        under = np.full((64, 64), 138, np.uint16)
+        merged = hdr_merge.merge(normal, under, 128, 1018, 4.0, CAMERA_GAINS)
+        rgb = develop_raw(merged, 128, 1018, grade=GradeSettings(), headroom=4.0)
+        self.assertGreater(int(rgb[20:-20, 20:-20].min()), 180)
+        self.assertLess(int(np.ptp(rgb[32, 32])), 6)
+
+    def test_saturated_light_is_white_whatever_the_white_balance(self):
+        raw = np.full((32, 32), 128 + 4 * 890, np.uint16)
+        for profile in ("rec709", "rec709m", "clog3"):
+            rgb = develop_raw(raw, 128, 1018, headroom=4.0,
+                              grade=GradeSettings(temperature=2600, output_profile=profile))
+            self.assertLess(int(np.ptp(rgb[16, 16])), 3, profile)
+
+    def test_lamp_has_no_coloured_rim_under_warm_light(self):
+        # A lamp beyond both exposures on a wall lit by the same warm light.
+        temperature = 2600.0
+        gains = np.array(CAMERA_GAINS) * _white_balance_gains(temperature, 0.0)
+        ys, xs = np.mgrid[0:120, 0:160]
+        distance = np.hypot(ys - 60, xs - 80)
+        light = 180.0 + 8000.0 / (1 + np.exp((distance - 20) / 1.5))
+        mosaic = np.empty_like(light)
+        for oy, ox, gain in ((0, 0, gains[0]), (0, 1, gains[1]), (1, 0, gains[1]), (1, 1, gains[2])):
+            mosaic[oy::2, ox::2] = light[oy::2, ox::2] / gain
+        normal, under = (
+            np.clip(np.rint(128 + mosaic / step), 0, 1023).astype(np.uint16) for step in (1, 4)
+        )
+        merged = hdr_merge.merge(normal, under, 128, 1018, 4.0, CAMERA_GAINS)
+        for profile in ("rec709", "rec709m"):
+            rgb = develop_raw(
+                merged, 128, 1018, headroom=4.0,
+                grade=GradeSettings(temperature=temperature, output_profile=profile),
+            ).astype(int)
+            cells = (rgb[::2, ::2] + rgb[1::2, ::2] + rgb[::2, 1::2] + rgb[1::2, 1::2]) / 4
+            violet = np.minimum(cells[..., 0], cells[..., 2]) - cells[..., 1]
+            self.assertLess(float(violet.max()), 14, profile)
+            self.assertGreater(int(rgb[60, 80].min()), 245, profile)
+
+    def test_hdr_tone_curve_is_monotonic_and_keeps_shadows(self):
+        levels = np.linspace(0, 4 * 890, 64).astype(np.float32)
+        values = []
+        for level in levels:
+            raw = np.empty((8, 8), np.float32)
+            raw[0::2, 0::2] = level / 2.0
+            raw[0::2, 1::2] = raw[1::2, 0::2] = level
+            raw[1::2, 1::2] = level / 1.6
+            mosaic = np.rint(raw + 128).astype(np.uint16)
+            values.append(int(develop_raw(mosaic, 128, 1018, output_bits=16, headroom=4.0)[4, 4, 1]))
+            if level < 0.3 * 890:
+                plain = int(develop_raw(mosaic, 128, 1018, output_bits=16)[4, 4, 1])
+                self.assertLess(abs(plain - values[-1]), 200)
+        self.assertTrue(np.all(np.diff(values) >= 0))
+        self.assertGreater(values[-1], values[len(values) // 2] + 2000)
+
+    def test_calibrated_matrix_keeps_neutral(self):
+        np.testing.assert_allclose(REC709_FROM_CAMERA @ np.ones(3), np.ones(3), atol=1e-5)
+
+    def test_flat_image_has_no_coloured_border(self):
+        raw = np.empty((32, 32), np.uint16)
+        raw[0::2, 0::2], raw[0::2, 1::2], raw[1::2, 0::2], raw[1::2, 1::2] = 200, 336, 336, 258
+        rgb = develop_raw(raw, 64, 1023).astype(int)
+        self.assertLessEqual(int(np.ptp(rgb.reshape(-1, 3), axis=0).max()), 1)
+
+
 class DefectTests(unittest.TestCase):
     def noisy(self, seed, black=128):
         rng = np.random.default_rng(seed)
@@ -500,6 +776,75 @@ class TranslationTests(unittest.TestCase):
         finally:
             i18n.set_language("fr")
         self.assertEqual(i18n.tr("Retirer"), "Retirer")
+
+
+class GpuPreviewTests(unittest.TestCase):
+    """The graphics card must show what the export writes (skipped without OpenGL 3.3)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+        try:
+            cls.hidden = gpu_preview.HiddenRenderer()
+        except (gpu_preview.GpuError, RuntimeError) as error:
+            raise unittest.SkipTest(f"OpenGL : {error}")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.hidden.close()
+
+    @staticmethod
+    def scene(height=96, width=128):
+        noise = np.random.default_rng(3).integers(0, 60, (height, width))
+        slope = np.linspace(0, 7000, width)[None, :] + np.linspace(0, 1100, height)[:, None]
+        raw = (1024 + slope + noise).astype(np.uint16)
+        raw[20:40, 30:60] = 1024 + 4 * 7120
+        return raw
+
+    def assert_same(self, grade, headroom=1.0, lut=None, optics=None, raw=None):
+        raw = self.scene() if raw is None else raw
+        reader = SimpleNamespace(
+            black=1024, white=8144, headroom=headroom, height=raw.shape[0], width=raw.shape[1]
+        )
+        expected = develop_raw(raw, 1024, 8144, lut, 8, grade, optics, headroom)
+        renderer = self.hidden.renderer
+        renderer.set_look(gpu_look(reader, lut, grade, optics))
+        renderer.render(raw)
+        apart = np.abs(renderer.pixels().astype(int) - expected)
+        self.assertLessEqual(apart.max(), 2)
+        self.assertLess(apart.mean(), 0.05)
+
+    def test_same_picture_as_the_export(self):
+        everything = GradeSettings(
+            exposure=0.4, contrast=1.2, temperature=3500, highlights=-30, shadows=20,
+            whites=10, blacks=-10, saturation=1.3, vibrance=0.3, clarity=30, sharpening=40,
+            noise_reduction=40, denoiser="simple", hsl=((10, 20, -10),) * 6,
+            shadow_toning=30, highlight_toning=20, curve=((0, 0.02), (0.5, 0.6), (1, 1)),
+        )
+        for grade in (
+            GradeSettings(), GradeSettings(output_profile="rec709m"),
+            GradeSettings(output_profile="clog3", exposure=1, sharpening=30), everything,
+        ):
+            for headroom in (1.0, 4.0):
+                with self.subTest(profile=grade.output_profile, headroom=headroom):
+                    self.assert_same(grade, headroom)
+
+    def test_frames_come_back_from_the_card(self):
+        renderer = self.hidden.renderer
+        for raw in (self.scene(), self.scene().astype(np.float32) + 0.25):
+            self.assertTrue(renderer.keep(5, raw))
+            np.testing.assert_array_equal(renderer.read(5), raw)
+        renderer.clear()
+        self.assertEqual(renderer.bytes, 0)
+
+    def test_the_card_memory_is_bounded(self):
+        renderer, raw = self.hidden.renderer, self.scene()
+        with patch.object(gpu_preview, "VRAM_CACHE_BYTES", 2 * raw.nbytes):
+            self.assertEqual([renderer.keep(i, raw) for i in range(3)], [True, True, False])
+            renderer.drop(0)
+            self.assertTrue(renderer.keep(2, raw))
+        renderer.clear()
 
 
 class LensfunTests(unittest.TestCase):

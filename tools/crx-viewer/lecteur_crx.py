@@ -5,6 +5,8 @@ import ctypes
 import glob
 import mmap
 import os
+import multiprocessing
+import pickle
 import queue
 import re
 import shutil
@@ -15,15 +17,18 @@ import tempfile
 import threading
 import time
 import warnings
-from collections import OrderedDict
+from bisect import bisect_right
 from contextlib import contextmanager
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QAction, QActionGroup, QColor, QImage, QPainter, QPen, QPixmap, QSurfaceFormat,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -39,18 +44,22 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QProgressBar,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QSplitter,
+    QStackedWidget,
     QTabWidget,
-    QToolBar,
     QVBoxLayout,
     QWidget,
 )
+import gpu_preview
 import oidn_denoise
-from i18n import LANGUAGES, language, save_language, tr
+import theme
+from hdr_merge import HdrMlv, detect_hdr
+from i18n import LANGUAGES, language, load_setting, save_language, save_setting, tr
 from lensfun_optics import (
     LensDatabase,
     OpticalCorrection,
@@ -58,6 +67,7 @@ from lensfun_optics import (
     download_lensfun_database,
     lensfun_data_directory,
     profile_correction_availability,
+    radial_table,
     split_camera_name,
 )
 
@@ -72,8 +82,11 @@ ALIGN64 = lambda value: (value + 63) & ~63
 HSL_CHANNELS = ("Rouge", "Jaune", "Vert", "Cyan", "Bleu", "Magenta")
 HSL_CENTRES = (0, 60, 120, 180, 240, 300)
 DEFAULT_CURVE = ((0.0, 0.0), (1.0, 1.0))
-PREVIEW_MAX_WORKERS = 4
-PREVIEW_PREFETCH_FRAMES = 6
+PREVIEW_MAX_WORKERS = 10
+CACHE_MAX_BYTES = 3 * 1024 ** 3     # decoded frames kept in memory, at most
+CACHE_MIN_FRAMES = 8
+POLL_SECONDS = 0.005               # spent at a time on putting finished frames away
+CACHE_IDLE_SECONDS = 0.6            # rest after a change before frames are prepared
 
 
 class ExportCancelled(Exception):
@@ -172,6 +185,7 @@ def _prepare_export_frame(
     rgb = develop_raw(
         raw, reader.black, reader.white, lut,
         output_bits=output_bits, grade=grade, optics=optics,
+        headroom=getattr(reader, "headroom", 1.0),
     )
     if cancel_event.is_set():
         raise ExportCancelled()
@@ -238,6 +252,14 @@ def _preview_worker_count(logical_processors=None):
     return max(1, min(PREVIEW_MAX_WORKERS, logical_processors - 2))
 
 
+def _cache_frame_count(width, height, available_memory=None):
+    """Frames kept in memory: decoded RAW (2 B/px) and half-size preview (0.75 B/px)."""
+    if available_memory is None:
+        available_memory = _available_memory_bytes() or 2 * 1024 ** 3
+    budget = min(CACHE_MAX_BYTES, available_memory * 0.4)
+    return max(CACHE_MIN_FRAMES, int(budget / max(1, width * height * 2.75)))
+
+
 @dataclass(frozen=True)
 class Frame:
     part: int
@@ -270,6 +292,7 @@ class GradeSettings:
     shadow_toning: float = 0.0
     highlight_color: tuple = (1.0, 0.88, 0.65)
     highlight_toning: float = 0.0
+    output_profile: str = "rec709"   # one of OUTPUT_PROFILES
 
 
 class Lut3D:
@@ -580,7 +603,9 @@ class CrxMlv:
         self.focal_length = 0.0
         self.aperture = 0.0
         self.focus_distance = 0.0
+        self.headroom = 1.0         # light kept above `white` (merged HDR clips: more)
         self.repair_defects = True
+        self.defect_frames = None   # frames searched for hot pixels (None: all)
         self._hot_pixels = None
         self._defect_lock = threading.Lock()
         try:
@@ -596,6 +621,19 @@ class CrxMlv:
             self.close()
             raise
 
+    def __getstate__(self):
+        """For another process: the clip is read there from its own file handles."""
+        state = self.__dict__.copy()
+        for name in ("files", "maps", "_defect_lock"):
+            del state[name]
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._defect_lock = threading.Lock()
+        self.files = [open(part, "rb") for part in self.paths]
+        self.maps = [mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) for f in self.files]
+
     def close(self):
         for data in self.maps:
             data.close()
@@ -603,6 +641,10 @@ class CrxMlv:
             file_obj.close()
         self.maps.clear()
         self.files.clear()
+
+    @property
+    def clip_white(self):
+        return self.white
 
     def _scan(self):
         for part_index, data in enumerate(self.maps):
@@ -717,9 +759,10 @@ class CrxMlv:
         """Photosites stuck far from their neighbours in several frames of the clip."""
         with self._defect_lock:
             if self._hot_pixels is None:
-                count = len(self.frames)
+                usable = self.defect_frames or range(len(self.frames))
+                count = len(usable)
                 indices = sorted({
-                    int(i) for i in
+                    usable[int(i)] for i in
                     np.linspace(0, count - 1, min(HOT_PIXEL_SAMPLE_FRAMES, count))
                 })
 
@@ -873,6 +916,72 @@ CAMERA_GAINS = (2.0, 1.0, 1.6)
 LUMA = np.array((0.2126, 0.7152, 0.0722), dtype=np.float32)
 TONE_TABLE_SIZE = 65536
 RENDER_CHUNK_ROWS = 64
+
+# Canon Log 3 output.
+# XYZ (D65) -> camera RGB of the EOS RP, x 10000 (LibRaw / Adobe DNG colour data).
+RP_XYZ_TO_CAMERA = (
+    (8608, -2097, -1178),
+    (-5425, 13265, 2383),
+    (-1149, 2238, 5680),
+)
+# Canon Cinema Gamut primaries and white point (CIE xy, D65 white).
+CINEMA_GAMUT_PRIMARIES = ((0.74, 0.27), (0.17, 1.14), (0.08, -0.10))
+D65_WHITE = (0.3127, 0.3290)
+# Linear light kept above sensor white in Canon Log 3 (the tone table covers 0..LOG_HEADROOM).
+LOG_HEADROOM = 16.0
+# rec709: camera colours as they are; rec709m: converted to Rec.709 with the RP's colour
+# matrix; clog3: Canon Log 3 / Cinema Gamut.
+OUTPUT_PROFILES = ("rec709", "rec709m", "clog3")
+REC709_PRIMARIES = ((0.64, 0.33), (0.30, 0.60), (0.15, 0.06))
+# Merged HDR clips in Rec.709: light above this level is compressed instead of clipped.
+HDR_KNEE = 0.35
+HDR_RIM_ROWS = 4   # rows around a pixel that decide whether it is on the rim of a lamp
+
+
+def _rgb_to_xyz(primaries, white):
+    """3x3 matrix from linear RGB with these primaries to CIE XYZ (white Y = 1)."""
+    columns = np.array(
+        [[x / y, 1.0, (1.0 - x - y) / y] for x, y in primaries], dtype=np.float64
+    ).T
+    wx, wy = white
+    white_xyz = np.array((wx / wy, 1.0, (1.0 - wx - wy) / wy))
+    return columns * np.linalg.solve(columns, white_xyz)
+
+
+def gamut_from_camera(xyz_to_camera, primaries, white=D65_WHITE):
+    """Camera RGB (white-balanced: neutral = equal values) -> linear RGB of a gamut.
+
+    Same method as dcraw/LibRaw: rows normalised so that the gamut's white maps to
+    camera (1, 1, 1), then inverted.
+    """
+    camera_from_gamut = (np.asarray(xyz_to_camera, dtype=np.float64) / 10000.0) @ _rgb_to_xyz(
+        primaries, white
+    )
+    camera_from_gamut /= camera_from_gamut.sum(axis=1, keepdims=True)
+    return np.linalg.inv(camera_from_gamut).astype(np.float32)
+
+
+CINEMA_GAMUT_FROM_CAMERA = gamut_from_camera(RP_XYZ_TO_CAMERA, CINEMA_GAMUT_PRIMARIES)
+REC709_FROM_CAMERA = gamut_from_camera(RP_XYZ_TO_CAMERA, REC709_PRIMARIES)
+
+
+def canon_log3(linear):
+    """Canon Log 3 encoding of scene-linear reflectance (0.18 = middle grey).
+
+    Returns full-range signal values: fed to FFmpeg as RGB, they become the legal-range
+    10-bit code values of Canon's specification (0.18 -> code 351, 34.3 % of 1023).
+    """
+    x = np.asarray(linear, dtype=np.float64) / 0.9
+    encoded = np.where(
+        x < -0.014,
+        -0.42889912 * np.log10(np.maximum(-x * 14.98325 + 1, 1e-12)) + 0.07623209,
+        np.where(
+            x <= 0.014,
+            2.3069815 * x + 0.073059361,
+            0.42889912 * np.log10(np.maximum(x * 14.98325 + 1, 1e-12)) + 0.069886632,
+        ),
+    )
+    return encoded.astype(np.float32)
 _render_pool = None
 _render_pool_lock = threading.Lock()
 _render_local = threading.local()
@@ -971,6 +1080,9 @@ class _RenderPlan:
     lut3d: object
     output_bits: int
     oidn_quality: object = None  # OIDN quality level, or None for the simple filter
+    log: bool = False            # Canon Log 3 / Cinema Gamut output
+    headroom: float = 1.0        # largest camera value (above 1 for a merged HDR clip)
+    matrix: object = None        # camera -> Rec.709, or None for the camera's own colours
 
 
 def _tone_curve(values, grade):
@@ -1017,7 +1129,7 @@ def _oidn_quality(grade, preview):
     return _OIDN_QUALITY.get(grade.denoise_quality, oidn_denoise.QUALITY_BALANCED)
 
 
-def _render_plan(grade, lut, output_bits, oidn_quality=None):
+def _render_plan(grade, lut, output_bits, oidn_quality=None, headroom=1.0):
     """Precompute everything that does not depend on the pixels.
 
     The per-channel end of the chain (tone curve, Rec.709 gamma, 1D LUT, quantisation)
@@ -1026,6 +1138,20 @@ def _render_plan(grade, lut, output_bits, oidn_quality=None):
     grade = grade or GradeSettings()
     gains = _white_balance_gains(grade.temperature, grade.tint) * np.float32(2 ** grade.exposure)
     x = np.linspace(0.0, 1.0, TONE_TABLE_SIZE, dtype=np.float32)
+    detail = bool(grade.clarity or grade.sharpening)
+    if grade.output_profile == "clog3":
+        # Log footage is graded later (DaVinci...): only exposure, white balance, noise
+        # reduction and detail apply; the tone curve, colour tools and LUT are skipped.
+        table = canon_log3(x * np.float32(LOG_HEADROOM))[:, None].repeat(3, axis=1)
+        table = np.ascontiguousarray(_quantize(table, output_bits))
+        return _RenderPlan(
+            grade=grade, gains=gains,
+            halo=(1 if grade.noise_reduction > 0 and oidn_quality is None else 0)
+            + (1 if detail else 0) + (HDR_RIM_ROWS if headroom > 1.0 else 0),
+            tones=False, colour=False, toning=False, hsl=False, detail=detail,
+            table=table, shared_table=True, lut3d=None, output_bits=output_bits,
+            oidn_quality=oidn_quality, log=True, headroom=float(headroom),
+        )
     toned = _rec709(_tone_curve(x, grade))
     lut3d = None
     if lut is not None and lut.size_3d is not None:
@@ -1036,12 +1162,11 @@ def _render_plan(grade, lut, output_bits, oidn_quality=None):
         if lut is not None:
             table = lut.apply(table)
         table = _quantize(table, output_bits)
-    detail = bool(grade.clarity or grade.sharpening)
     return _RenderPlan(
         grade=grade,
         gains=gains,
         halo=(1 if grade.noise_reduction > 0 and oidn_quality is None else 0)
-        + (1 if detail else 0),
+        + (1 if detail else 0) + (HDR_RIM_ROWS if headroom > 1.0 else 0),
         tones=bool(grade.shadows or grade.highlights or grade.blacks or grade.whites),
         colour=bool(grade.saturation != 1.0 or grade.vibrance),
         toning=bool(grade.shadow_toning or grade.highlight_toning),
@@ -1053,16 +1178,96 @@ def _render_plan(grade, lut, output_bits, oidn_quality=None):
         lut3d=lut3d,
         output_bits=output_bits,
         oidn_quality=oidn_quality,
+        headroom=float(headroom),
+        matrix=REC709_FROM_CAMERA if grade.output_profile == "rec709m" else None,
     )
+
+
+def _compress_highlights(rgb, peak):
+    """Bring light between HDR_KNEE and peak under 1, keeping hue; in place."""
+    if peak <= 1.0:
+        return rgb
+    knee = np.float32(HDR_KNEE)
+    room = np.float32(1.0 - HDR_KNEE)
+    top = np.float32((peak - HDR_KNEE) / (1.0 - HDR_KNEE))
+
+    def curve(values):
+        over = np.maximum(values - knee, 0) / room
+        return np.where(
+            values > knee, knee + room * over * (1 + over / (top * top)) / (1 + over), values
+        ).astype(np.float32)
+
+    level = rgb.max(axis=-1)
+    if level.max() <= knee:
+        return rgb
+    compressed = curve(level)
+    # One factor for the three channels keeps the hue; a share of the per-channel curve
+    # lets very bright colours fade towards white, as film does, instead of glowing.
+    softened = curve(rgb)
+    rgb *= (compressed / np.maximum(level, np.float32(1e-6)))[..., None]
+    rgb += np.float32(0.4) * (softened - rgb)
+    return rgb
 
 
 def _grade_linear(rgb, plan):
     """Colour grading in linear light, in place where possible; returns float RGB in [0, 1]."""
     grade = plan.grade
+    if plan.headroom > 1.0:
+        return _grade_linear_hdr(rgb, plan)
     np.clip(rgb, 0, 1, out=rgb)
     if grade.noise_reduction > 0 and plan.oidn_quality is None:
         rgb = _spatial_denoise(rgb, grade.noise_reduction)
     rgb *= plan.gains
+    if plan.log:
+        return _grade_log(rgb, plan)
+    if plan.matrix is not None:
+        rgb = rgb @ plan.matrix.T
+        np.maximum(rgb, 0, out=rgb)
+    return _grade_display(rgb, plan)
+
+
+def _window5(image, axis, combine):
+    """Maximum or sum of 5 neighbours along an axis."""
+    size = image.shape[axis]
+    padded = np.pad(image, [(2, 2) if a == axis else (0, 0) for a in (0, 1)], mode="edge")
+    views = [np.take(padded, range(k, k + size), axis) for k in range(5)]
+    result = views[0]
+    for view in views[1:]:
+        result = combine(result, view)
+    return result
+
+
+def _grade_linear_hdr(rgb, plan):
+    """Start of the chain for a merged HDR clip: nothing is clipped at sensor white."""
+    np.maximum(rgb, 0, out=rgb)
+    if plan.grade.noise_reduction > 0 and plan.oidn_quality is None:
+        rgb = _spatial_denoise(rgb, plan.grade.noise_reduction)
+    camera_gains = np.array(CAMERA_GAINS, dtype=np.float32)
+    # Where even the under-exposed frame is saturated the colour is unknown: fade to white
+    # after white balance, or the lamp would take the colour of the correction.
+    filled = (rgb / camera_gains).max(axis=-1) / np.float32(plan.headroom)
+    rgb *= plan.gains
+    # The rim is included: demosaicing such a steep edge gives it false colours.
+    white = _smoothstep(0.35, 0.65, filled)
+    if white.max() > 0:
+        for combine in (np.maximum, np.add):
+            for axis in (0, 1):
+                white = _window5(white, axis, combine)
+        white = np.minimum(white * np.float32(1.5 / 25), 1)[..., None]
+        rgb += white * ((rgb @ LUMA)[..., None] - rgb)
+    if plan.log:
+        return _grade_log(rgb, plan)
+    if plan.matrix is not None:
+        rgb = rgb @ plan.matrix.T
+        np.maximum(rgb, 0, out=rgb)
+    # Burnt areas are filled with neutral light, whose strongest raw channel is at headroom.
+    peak = plan.headroom * float((camera_gains * plan.gains).min())
+    return _grade_display(_compress_highlights(rgb, peak), plan)
+
+
+def _grade_display(rgb, plan):
+    """Tone, colour and detail tools of the Rec.709 profiles."""
+    grade = plan.grade
     if grade.contrast != 1.0:
         rgb -= np.float32(0.18)
         rgb *= np.float32(grade.contrast)
@@ -1092,17 +1297,7 @@ def _grade_linear(rgb, plan):
         rgb += luminance
 
     if plan.detail:
-        luminance = rgb @ LUMA
-        padded = np.pad(luminance, 1, mode="edge")
-        blurred = (
-            padded[1:-1, 1:-1] * 4
-            + padded[:-2, 1:-1]
-            + padded[2:, 1:-1]
-            + padded[1:-1, :-2]
-            + padded[1:-1, 2:]
-        ) / 8
-        detail = (luminance - blurred)[..., None]
-        rgb += detail * np.float32(grade.clarity * 0.04 + grade.sharpening * 0.025)
+        rgb = _add_detail(rgb, grade)
 
     if plan.hsl:
         rgb = _apply_hsl(np.clip(rgb, 0, 1), grade.hsl).astype(np.float32)
@@ -1117,6 +1312,31 @@ def _grade_linear(rgb, plan):
                 tint = np.asarray(colour, dtype=np.float32) - 0.5
                 rgb += mask[..., None] * np.float32(strength * 0.01) * tint
     np.clip(rgb, 0, 1, out=rgb)
+    return rgb
+
+
+def _add_detail(rgb, grade):
+    luminance = rgb @ LUMA
+    padded = np.pad(luminance, 1, mode="edge")
+    blurred = (
+        padded[1:-1, 1:-1] * 4
+        + padded[:-2, 1:-1]
+        + padded[2:, 1:-1]
+        + padded[1:-1, :-2]
+        + padded[1:-1, 2:]
+    ) / 8
+    detail = (luminance - blurred)[..., None]
+    rgb += detail * np.float32(grade.clarity * 0.04 + grade.sharpening * 0.025)
+    return rgb
+
+
+def _grade_log(rgb, plan):
+    """Canon Log 3 path: Cinema Gamut, no clipping at sensor white, scaled for the table."""
+    if plan.detail:
+        rgb = _add_detail(rgb, plan.grade)
+    rgb = rgb @ CINEMA_GAMUT_FROM_CAMERA.T
+    np.clip(rgb, 0, LOG_HEADROOM, out=rgb)
+    rgb *= np.float32(1.0 / LOG_HEADROOM)
     return rgb
 
 
@@ -1246,7 +1466,8 @@ def _bilinear_source(raw, black, white):
         top = max(0, (start - 2) & ~1)
         bottom = min(height, stop + 2)
         block = raw[top:bottom, :width].astype(np.float32)
-        padded = np.pad(block, 1, mode="edge")
+        # "reflect" keeps the RGGB order outside the image ("edge" gave a coloured border).
+        padded = np.pad(block, 1, mode="reflect")
         center = padded[1:-1, 1:-1]
         up, down = padded[:-2, 1:-1], padded[2:, 1:-1]
         left, right = padded[1:-1, :-2], padded[1:-1, 2:]
@@ -1363,27 +1584,153 @@ def _oidn_mosaic(raw, black, white, plan, preview=False):
     return mosaic
 
 
-def preview_bayer(raw, black, white, lut=None, grade=None, optics=None):
+def _preview_pixels(raw, black, white, lut=None, grade=None, optics=None, headroom=1.0):
     """Create a quick half-resolution RGGB preview with the export grade."""
     raw = np.asarray(raw)
-    plan = _render_plan(grade, lut, 8, _oidn_quality(grade, preview=True))
+    plan = _render_plan(grade, lut, 8, _oidn_quality(grade, preview=True), headroom)
     raw = _oidn_mosaic(raw, black, white, plan, preview=True)
     height, width, source = _bayer_quarter(raw, black, white)
     source = _with_optics(height, width, source, optics)
-    rendered = _render(height, width, source, plan)
+    return _render(height, width, source, plan)
+
+
+def preview_bayer(*args, **kwargs):
+    return preview_image(_preview_pixels(*args, **kwargs))
+
+
+def preview_image(rendered):
+    height, width = rendered.shape[:2]
     return QImage(
         rendered.data, width, height, width * 3, QImage.Format.Format_RGB888,
     ).copy()
 
 
-def develop_raw(raw, black, white, lut=None, output_bits=8, grade=None, optics=None):
+# Frames are prepared by other processes: Python runs one thread at a time, so threads
+# would slow each other down and make the display stutter.
+SMALL_FRAME_PIXELS = 4_000_000
+_process_clip = (None, None)        # in a worker process: (key, clip)
+_process_lut = (None, None)
+
+
+def _process_start():
+    """A worker process must not outlive a viewer that stopped abruptly."""
+    def follow_viewer():
+        multiprocessing.parent_process().join()
+        os._exit(1)
+
+    threading.Thread(target=follow_viewer, daemon=True).start()
+
+
+def _process_ready():
+    time.sleep(0.2)     # long enough for every process to be started
+
+
+def _process_preview(key, clip, index, decoded, lut_path, grade, optics, render):
+    """In a worker process: (RAW frame, bits, encoding time, preview pixels or None)."""
+    global _process_clip, _process_lut
+    if _process_clip[0] != key:
+        if _process_clip[1] is not None:
+            _process_clip[1].close()
+        _process_clip = (None, None)
+        _process_clip = (key, pickle.loads(clip))
+    reader = _process_clip[1]
+    raw, bits, encode_us = decoded or reader.decode(index)
+    if not render:
+        return raw, bits, encode_us, None
+    if _process_lut[0] != lut_path:
+        _process_lut = (lut_path, Lut3D(lut_path) if lut_path else None)
+    # One thread per process is best for video; a large photo gets them all.
+    _render_local.inside = raw.size <= SMALL_FRAME_PIXELS
+    pixels = _preview_pixels(
+        raw, reader.black, reader.white, _process_lut[1], grade, optics, reader.headroom
+    )
+    return (None if decoded else raw), bits, encode_us, pixels
+
+
+class PreviewProcesses:
+    """Worker processes of the preview, with a fallback to this process if they fail."""
+
+    def __init__(self, count):
+        self._lock = threading.Lock()
+        self._clip = (None, None, None)
+        self._serial = 0
+        # Each process works on its own frame: no need for matrix threads on top.
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+        try:
+            self._pool = ProcessPoolExecutor(
+                count, multiprocessing.get_context("spawn"), initializer=_process_start,
+            )
+            for _ in range(count):
+                self._pool.submit(_process_ready)
+        except (OSError, RuntimeError):
+            self._pool = None
+
+    def _packed(self, reader, revision):
+        with self._lock:
+            if self._clip[0] is not reader or self._clip[1][1] != revision:
+                if reader.repair_defects:
+                    reader.hot_pixels()     # searched once, for all the processes
+                self._serial += 1
+                self._clip = (reader, (self._serial, revision), pickle.dumps(reader))
+            return self._clip[1:]
+
+    def preview(self, reader, revision, index, lut, grade, optics, decoded=None, gpu=False):
+        """(preview, bits, encoding time, width, height, RAW frame).
+
+        With `gpu` the preview is the denoised mosaic, or None when it is the RAW frame.
+        """
+        # The AI noise filter runs here: it already uses the graphics card or every core.
+        quality = _oidn_quality(grade, preview=True)
+        render = quality is None and not gpu
+        pixels = None
+        if self._pool is not None and not (decoded and not render):
+            try:
+                key, clip = self._packed(reader, revision)
+                raw, bits, encode_us, pixels = self._pool.submit(
+                    _process_preview, key, clip, index, decoded,
+                    str(lut.path) if lut else None, grade, optics, render,
+                ).result()
+                decoded = decoded or (raw, bits, encode_us)
+            except (BrokenProcessPool, pickle.PicklingError):
+                self._pool = None
+        raw, bits, encode_us = decoded or reader.decode(index)
+        if gpu:
+            mosaic = None
+            if quality is not None:
+                plan = _render_plan(grade, None, 8, quality, reader.headroom)
+                mosaic = _oidn_mosaic(raw, reader.black, reader.white, plan)
+            return mosaic, bits, encode_us, raw.shape[1], raw.shape[0], raw
+        if pixels is None:
+            pixels = _preview_pixels(
+                raw, reader.black, reader.white, lut, grade, optics, reader.headroom
+            )
+        return (preview_image(pixels), bits, encode_us, raw.shape[1], raw.shape[0], raw)
+
+    def close(self):
+        if self._pool is not None:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+
+
+def develop_raw(
+    raw, black, white, lut=None, output_bits=8, grade=None, optics=None, headroom=1.0
+):
     """Bilinear RGGB demosaic and colour rendering for video export."""
     raw = np.asarray(raw)
-    plan = _render_plan(grade, lut, output_bits, _oidn_quality(grade, preview=False))
+    plan = _render_plan(grade, lut, output_bits, _oidn_quality(grade, preview=False), headroom)
     raw = _oidn_mosaic(raw, black, white, plan)
     height, width, source = _bilinear_source(raw, black, white)
     source = _with_optics(height, width, source, optics)
     return _render(height, width, source, plan)
+
+
+def gpu_look(reader, lut, grade, optics):
+    """Settings of develop_raw for the graphics card: same plan, same tables, 8 bits."""
+    return gpu_preview.Look(
+        plan=_render_plan(grade, lut, 8, _oidn_quality(grade, preview=True), reader.headroom),
+        black=reader.black, white=reader.white, camera_gains=CAMERA_GAINS,
+        log_matrix=CINEMA_GAMUT_FROM_CAMERA, log_headroom=LOG_HEADROOM, knee=HDR_KNEE,
+        radial=radial_table(reader.width & ~1, reader.height & ~1, optics),
+    )
 
 
 def _ffmpeg_hint(log_text):
@@ -1402,38 +1749,102 @@ def _ffmpeg_hint(log_text):
     return ""
 
 
-def build_ffmpeg_command(ffmpeg, output, width, height, fps, codec, backend):
-    hevc = codec == "H.265 · 10-bit"
-    encoder_names = {
+CODEC_H264 = "H.264 · 8-bit"
+CODEC_H265 = "H.265 · 10-bit"
+CODEC_PRORES = "ProRes 422 HQ · 10-bit"
+CODECS = (CODEC_H264, CODEC_H265, CODEC_PRORES)
+
+
+def codec_bits(codec):
+    return 8 if codec == CODEC_H264 else 10
+
+
+def codec_suffix(codec):
+    return {CODEC_H264: "_H264.mp4", CODEC_H265: "_H265.mp4", CODEC_PRORES: "_ProRes.mov"}[codec]
+
+
+def encoder_name(codec, backend):
+    """FFmpeg encoder for a codec and backend (ProRes is always encoded on the CPU)."""
+    if codec == CODEC_PRORES:
+        return "prores_ks"
+    hevc = codec == CODEC_H265
+    return {
         ("CPU (libx264/libx265)", False): "libx264",
         ("CPU (libx264/libx265)", True): "libx265",
         ("NVIDIA NVENC", False): "h264_nvenc",
         ("NVIDIA NVENC", True): "hevc_nvenc",
         ("Intel Quick Sync", False): "h264_qsv",
         ("Intel Quick Sync", True): "hevc_qsv",
-    }
-    encoder = encoder_names[(backend, hevc)]
-    input_pix_fmt = "rgb48le" if hevc else "rgb24"
-    output_pix_fmt = "yuv420p10le" if hevc else "yuv420p"
-    if backend == "Intel Quick Sync":
-        output_pix_fmt = "p010le" if hevc else "nv12"
+    }[(backend, hevc)]
+
+
+UHD_WIDTH = 3840
+UPSCALE_SHARPNESS = 25     # default, in % of the strongest setting
+
+
+def upscaled_size(width, height):
+    """Size of a 4K export: 3840 wide, height following the clip; never smaller than the clip."""
+    if width >= UHD_WIDTH:
+        return width, height
+    return UHD_WIDTH, 2 * round(height * UHD_WIDTH / width / 2)
+
+
+def upscale_filter(width, height, pix_fmt, sharpness):
+    """FFmpeg filters enlarging RGB frames to width x height; sharpness 0-100, luma only."""
+    planar = {"nv12": "yuv420p", "p010le": "yuv420p10le"}.get(pix_fmt, pix_fmt)
+    filters = [
+        f"scale={width}:{height}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp"
+        ":out_color_matrix=bt709:out_range=tv",
+        f"format={planar}",
+    ]
+    if sharpness > 0:
+        filters.append(f"unsharp=5:5:{sharpness * 0.015:.3f}:5:5:0")
+    return ",".join(filters)
+
+
+def build_ffmpeg_command(
+    ffmpeg, output, width, height, fps, codec, backend, log=False, upscale=None
+):
+    """FFmpeg command line reading raw RGB frames on stdin.
+
+    log: Canon Log 3 / Cinema Gamut footage. H.264/H.265/ProRes have no tag for
+    them, so primaries and transfer are left unspecified; the editor is told what the
+    clip is by the user (e.g. DaVinci: Canon Cinema Gamut / Canon Log 3).
+    upscale: sharpness (0-100) of a 4K export, None to keep the size of the clip.
+    """
+    encoder = encoder_name(codec, backend)
+    ten_bit = codec_bits(codec) == 10
+    input_pix_fmt = "rgb48le" if ten_bit else "rgb24"
+    if codec == CODEC_PRORES:
+        output_pix_fmt = "yuv422p10le"
+    elif backend == "Intel Quick Sync":
+        output_pix_fmt = "p010le" if ten_bit else "nv12"
+    else:
+        output_pix_fmt = "yuv420p10le" if ten_bit else "yuv420p"
     command = [
         str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
         "-f", "rawvideo", "-pixel_format", input_pix_fmt,
         "-video_size", f"{width}x{height}", "-framerate", f"{fps:.8f}",
         "-i", "pipe:0", "-an", "-c:v", encoder,
     ]
-    if backend == "CPU (libx264/libx265)":
-        command.extend(["-preset", "medium", "-crf", "20" if hevc else "18"])
+    if codec == CODEC_PRORES:
+        command.extend(["-profile:v", "3", "-vendor", "apl0"])
+    elif backend == "CPU (libx264/libx265)":
+        command.extend(["-preset", "medium", "-crf", "20" if ten_bit else "18"])
     elif backend == "NVIDIA NVENC":
         command.extend(["-preset", "p1", "-rc", "vbr", "-cq", "20", "-b:v", "0"])
     else:
         command.extend(["-preset", "medium", "-global_quality", "23"])
-    if hevc:
+    if codec == CODEC_H265:
         command.extend(["-profile:v", "main10"])
+    if upscale is not None and upscaled_size(width, height) != (width, height):
+        command.extend([
+            "-vf", upscale_filter(*upscaled_size(width, height), output_pix_fmt, upscale)
+        ])
+    command.extend(["-pix_fmt", output_pix_fmt])
+    if not log:
+        command.extend(["-color_primaries", "bt709", "-color_trc", "bt709"])
     command.extend([
-        "-pix_fmt", output_pix_fmt,
-        "-color_primaries", "bt709", "-color_trc", "bt709",
         "-colorspace", "bt709", "-color_range", "tv",
         "-movflags", "+faststart", str(output),
     ])
@@ -1448,19 +1859,32 @@ class ValueControl(QWidget):
         self.scale = 1.0 / step
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(QLabel(label))
+        self.default = value
+        self.label = QLabel(label)
+        self.label.setObjectName("hint")
+        self.label.setFixedWidth(136)
+        self.label.setToolTip(tr("Double-clic : revenir à la valeur d’origine"))
+        self.label.installEventFilter(self)
+        layout.addWidget(self.label)
         self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setObjectName("value")
         self.slider.setRange(round(minimum * self.scale), round(maximum * self.scale))
         layout.addWidget(self.slider, 1)
         self.spin = QDoubleSpinBox()
         self.spin.setRange(minimum, maximum)
         self.spin.setSingleStep(step)
         self.spin.setDecimals(max(0, len(str(step).partition(".")[2])))
-        self.spin.setFixedWidth(82)
+        self.spin.setFixedWidth(74)
         layout.addWidget(self.spin)
         self.slider.valueChanged.connect(lambda number: self.spin.setValue(number / self.scale))
         self.spin.valueChanged.connect(self._spin_changed)
         self.spin.setValue(value)
+
+    def eventFilter(self, watched, event):
+        if watched is self.label and event.type() == QEvent.Type.MouseButtonDblClick:
+            self.setValue(self.default)
+            return True
+        return super().eventFilter(watched, event)
 
     def _spin_changed(self, value):
         self.slider.blockSignals(True)
@@ -1596,41 +2020,87 @@ class GradePanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(tabs)
 
+        tabs.setObjectName("tools")
+
+        def section(title, layout_type=QVBoxLayout):
+            group = QGroupBox(title)
+            return group, layout_type(group)
+
         base = QWidget()
-        base_form = QFormLayout(base)
-        for key, label, low, high, value, step in (
+        base_layout = QVBoxLayout(base)
+        base_layout.setContentsMargins(0, 0, 0, 0)
+        base_layout.setSpacing(8)
+        group, self.output_form = section(tr("Rendu"), QFormLayout)
+        self.profile_combo = QComboBox()
+        self.profile_combo.addItem(tr("Rec.709 (image finie)"), "rec709")
+        self.profile_combo.addItem(tr("Rec.709 (couleurs calibrées RP)"), "rec709m")
+        self.profile_combo.addItem(tr("Canon Log 3 · Cinema Gamut"), "clog3")
+        self.profile_combo.currentIndexChanged.connect(self._profile_changed)
+        self.output_form.addRow(tr("Profil de sortie :"), self.profile_combo)
+        self.profile_note = QLabel(
+            tr("Canon Log 3 : image plate qui garde toute la dynamique du RAW, à étalonner "
+               "ensuite (DaVinci Resolve : Canon Cinema Gamut / Canon Log 3, ou LUT Canon). "
+               "Seuls l’exposition, la balance des blancs, la réduction du bruit, la netteté "
+               "et la correction optique s’appliquent ; la LUT chargée est ignorée.")
+        )
+        self.profile_note.setObjectName("hint")
+        self.profile_note.setWordWrap(True)
+        self.profile_note.setVisible(False)
+        self.output_form.addRow(self.profile_note)
+        base_layout.addWidget(group)
+
+        def add_controls(parent, rows):
+            for key, label, low, high, value, step in rows:
+                control = ValueControl(label, low, high, value, step)
+                control.valueChanged.connect(
+                    lambda number, name=key: self._set_value(name, number)
+                )
+                self.controls[key] = control
+                parent.addWidget(control)
+
+        group, rows = section(tr("Balance des blancs"))
+        add_controls(rows, (
+            ("temperature", tr("Température (K)"), WB_MIN_K, WB_MAX_K, 6500, 100),
+            ("tint", tr("Teinte vert / magenta"), -100, 100, 0, 1),
+        ))
+        white_balance_picker = QPushButton(tr("Pipette balance des blancs"))
+        white_balance_picker.clicked.connect(self.pickWhiteBalance.emit)
+        rows.addWidget(white_balance_picker)
+        base_layout.addWidget(group)
+
+        group, rows = section(tr("Lumière"))
+        add_controls(rows, (
             ("exposure", tr("Exposition (EV)"), -5, 5, 0, 0.1),
-            ("temperature", tr("Température de la lumière (K)"), WB_MIN_K, WB_MAX_K, 6500, 100),
-            ("tint", tr("Teinte vert ↔ magenta"), -100, 100, 0, 1),
             ("contrast", tr("Contraste"), 0.25, 2.5, 1, 0.01),
             ("highlights", tr("Hautes lumières"), -100, 100, 0, 1),
             ("shadows", tr("Ombres"), -100, 100, 0, 1),
             ("whites", tr("Blancs"), -100, 100, 0, 1),
             ("blacks", tr("Noirs"), -100, 100, 0, 1),
+        ))
+        base_layout.addWidget(group)
+
+        group, rows = section(tr("Intensité des couleurs"))
+        add_controls(rows, (
             ("saturation", tr("Saturation"), 0, 2, 1, 0.01),
             ("vibrance", tr("Vibrance"), -1, 1, 0, 0.01),
-        ):
-            control = ValueControl(label, low, high, value, step)
-            control.valueChanged.connect(
-                lambda number, name=key: self._set_value(name, number)
-            )
-            self.controls[key] = control
-            base_form.addRow(control)
-        white_balance_picker = QPushButton(tr("Pipette balance des blancs"))
-        white_balance_picker.clicked.connect(self.pickWhiteBalance.emit)
-        base_form.addRow(white_balance_picker)
-        tabs.addTab(base, tr("Base"))
+        ))
+        base_layout.addWidget(group)
+        base_layout.addStretch(1)
+        tabs.addTab(theme.scrolled(base), tr("Base"))
 
         detail = QWidget()
         detail_layout = QVBoxLayout(detail)
-        detail_form = QFormLayout()
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        detail_layout.setSpacing(8)
+        group, detail_form = section(tr("Réduction du bruit"), QFormLayout)
+        detail_layout.addWidget(group)
         self.denoiser_combo = QComboBox()
         self.denoiser_combo.addItem(tr("Open Image Denoise (IA)"), "oidn")
         self.denoiser_combo.addItem(tr("Filtre simple"), "simple")
         self.denoiser_combo.currentIndexChanged.connect(
             lambda _i: self._set_value("denoiser", self.denoiser_combo.currentData())
         )
-        detail_form.addRow(tr("Réduction du bruit :"), self.denoiser_combo)
+        detail_form.addRow(tr("Méthode :"), self.denoiser_combo)
         self.denoise_quality_combo = QComboBox()
         for text, value in ((tr("Rapide"), "fast"), (tr("Équilibrée"), "balanced"), (tr("Haute"), "high")):
             self.denoise_quality_combo.addItem(text, value)
@@ -1647,39 +2117,45 @@ class GradePanel(QWidget):
         )
         detail_form.addRow(tr("Qualité à l'export :"), self.denoise_quality_combo)
         self.denoiser_status = QLabel("")
+        self.denoiser_status.setObjectName("hint")
         self.denoiser_status.setWordWrap(True)
         detail_form.addRow(self.denoiser_status)
-        for key, label, minimum in (("noise_reduction", tr("Intensité de la réduction du bruit"), 0),
-                                    ("clarity", tr("Clarté / microcontraste"), -100),
-                                    ("sharpening", tr("Netteté"), -100)):
-            control = ValueControl(label, minimum, 100, 0, 1)
-            control.valueChanged.connect(
-                lambda number, name=key: self._set_value(name, number)
-            )
-            self.controls[key] = control
-            detail_form.addRow(control)
-        detail_layout.addLayout(detail_form)
+        noise = QVBoxLayout()
+        add_controls(noise, (("noise_reduction", tr("Intensité"), 0, 100, 0, 1),))
+        detail_form.addRow(noise)
+        group, rows = section(tr("Netteté et clarté"))
+        add_controls(rows, (
+            ("sharpening", tr("Netteté"), -100, 100, 0, 1),
+            ("clarity", tr("Clarté"), -100, 100, 0, 1),
+        ))
+        detail_layout.addWidget(group)
         detail_layout.addStretch(1)
-        tabs.addTab(detail, tr("Détails"))
 
         curve_page = QWidget()
         curve_layout = QVBoxLayout(curve_page)
-        curve_layout.addWidget(QLabel(
+        curve_layout.setContentsMargins(0, 0, 0, 0)
+        curve_help = QLabel(
             tr("Courbe de tonalité — cliquer pour ajouter, déplacer pour régler, "
             "double-cliquer un point pour le supprimer.")
-        ))
+        )
+        curve_help.setObjectName("hint")
+        curve_help.setWordWrap(True)
+        curve_layout.addWidget(curve_help)
         self.curve_editor = CurveEditor()
         self.curve_editor.curveChanged.connect(
             lambda points: self._set_value("curve", points)
         )
+        self.curve_editor.setMaximumHeight(420)
         curve_layout.addWidget(self.curve_editor, 1)
         reset_curve = QPushButton(tr("Réinitialiser la courbe"))
         reset_curve.clicked.connect(lambda: self._reset_curve())
         curve_layout.addWidget(reset_curve)
+        curve_layout.addStretch(0)
         tabs.addTab(curve_page, tr("Courbe"))
 
         colour_page = QWidget()
         colour_layout = QVBoxLayout(colour_page)
+        colour_layout.setContentsMargins(0, 0, 0, 0)
         colour_group = QGroupBox(tr("HSL ciblé — teinte, saturation et luminance"))
         colour_grid = QGridLayout(colour_group)
         colour_grid.addWidget(QLabel(tr("Couleur")), 0, 0)
@@ -1696,7 +2172,7 @@ class GradePanel(QWidget):
                 spin.setRange(low, high)
                 spin.setSingleStep(step)
                 spin.setDecimals(0)
-                spin.setFixedWidth(80)
+                spin.setMinimumWidth(64)
                 colour_grid.addWidget(spin, row, column)
                 spin.valueChanged.connect(
                     lambda value, index=row - 1: self._hsl_changed(index, value)
@@ -1729,11 +2205,32 @@ class GradePanel(QWidget):
         tone_form.addRow(self.highlight_toning)
         colour_layout.addWidget(tone_group)
         colour_layout.addStretch(1)
-        tabs.addTab(colour_page, tr("HSL / Virage"))
+        tabs.addTab(theme.scrolled(colour_page), tr("HSL / Virage"))
+        tabs.addTab(theme.scrolled(detail), tr("Détails"))
+
+        self.curve_page = curve_page
+        self.colour_page = colour_page
 
         reset = QPushButton(tr("Réinitialiser tous les réglages"))
         reset.clicked.connect(self.reset)
         layout.addWidget(reset)
+
+    def _update_profile_controls(self):
+        log = self.grade.output_profile == "clog3"
+        self.profile_note.setVisible(log)
+        for key in ("contrast", "highlights", "shadows", "whites", "blacks",
+                    "saturation", "vibrance"):
+            self.controls[key].setEnabled(not log)
+        self.curve_page.setEnabled(not log)
+        self.colour_page.setEnabled(not log)
+
+    def _profile_changed(self, _index):
+        self.grade = replace(self.grade, output_profile=self.profile_combo.currentData())
+        self._update_profile_controls()
+        self.gradeChanged.emit(self.grade)
+
+    def set_profile(self, profile):
+        self.profile_combo.setCurrentIndex(self.profile_combo.findData(profile))
 
     def _set_value(self, key, value):
         self.grade = replace(self.grade, **{key: value})
@@ -1777,7 +2274,8 @@ class GradePanel(QWidget):
                 spin.setValue(value)
         self.curve_editor.set_curve(self.grade.curve)
         for combo, value in ((self.denoiser_combo, self.grade.denoiser),
-                             (self.denoise_quality_combo, self.grade.denoise_quality)):
+                             (self.denoise_quality_combo, self.grade.denoise_quality),
+                             (self.profile_combo, self.grade.output_profile)):
             combo.blockSignals(True)
             combo.setCurrentIndex(combo.findData(value))
             combo.blockSignals(False)
@@ -1785,6 +2283,7 @@ class GradePanel(QWidget):
         self.highlight_toning.setValue(0)
         self.shadow_colour_button.setStyleSheet("")
         self.highlight_colour_button.setStyleSheet("")
+        self._update_profile_controls()
         self.gradeChanged.emit(self.grade)
 
 
@@ -1803,12 +2302,14 @@ class OpticalPanel(QWidget):
         self._updating_profiles = False
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 8)
-        group = QGroupBox(tr("Correction optique — profils Lensfun"))
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        group = QGroupBox(tr("Appareil et objectif"))
         form = QFormLayout(group)
         self.clip_label = QLabel(tr("Aucun clip"))
+        self.clip_label.setObjectName("hint")
         self.clip_label.setWordWrap(True)
-        form.addRow(tr("Métadonnées :"), self.clip_label)
+        form.addRow(self.clip_label)
         self.camera_combo = QComboBox()
         self.camera_combo.currentIndexChanged.connect(self._camera_selection_changed)
         self.camera_combo.setEnabled(False)
@@ -1817,7 +2318,6 @@ class OpticalPanel(QWidget):
             tr("Afficher aussi les objectifs non compatibles (adaptateurs)")
         )
         self.all_lenses_checkbox.toggled.connect(self._refresh_lens_profiles)
-        form.addRow(self.all_lenses_checkbox)
         self.profile_combo = QComboBox()
         self.profile_combo.setEditable(True)
         self.profile_combo.setEnabled(False)
@@ -1829,7 +2329,13 @@ class OpticalPanel(QWidget):
         self.profile_combo.currentIndexChanged.connect(self._selection_changed)
         self.profile_combo.activated.connect(lambda _index: self._emit_settings())
         self.profile_combo.lineEdit().editingFinished.connect(self._commit_profile_text)
+        for combo in (self.camera_combo, self.profile_combo):
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            combo.setMinimumContentsLength(12)
         form.addRow(tr("Profil objectif :"), self.profile_combo)
+        form.addRow(self.all_lenses_checkbox)
         self.focal_spin = QDoubleSpinBox()
         self.focal_spin.setRange(1, 2000)
         self.focal_spin.setDecimals(1)
@@ -1852,6 +2358,10 @@ class OpticalPanel(QWidget):
         self.distance_spin.setValue(0)
         self.distance_spin.valueChanged.connect(self._emit_settings)
         form.addRow(tr("Mise au point :"), self.distance_spin)
+        layout.addWidget(group)
+
+        group = QGroupBox(tr("Correction optique"))
+        form = QFormLayout(group)
         self.enable_checkbox = QCheckBox(tr("Activer la correction optique"))
         self.enable_checkbox.setEnabled(False)
         self.enable_checkbox.toggled.connect(self._emit_settings)
@@ -1872,14 +2382,21 @@ class OpticalPanel(QWidget):
 
         self.profile_status = QLabel(tr("Choisis un profil pour voir les corrections disponibles."))
         self.profile_status.setWordWrap(True)
+        self.profile_status.setObjectName("hint")
         form.addRow(self.profile_status)
+        layout.addWidget(group)
+
+        group = QGroupBox(tr("Base de profils Lensfun"))
+        form = QFormLayout(group)
         self.database_status = QLabel(tr("Base Lensfun non installée."))
+        self.database_status.setObjectName("hint")
         self.database_status.setWordWrap(True)
         form.addRow(self.database_status)
         self.download_button = QPushButton(tr("Télécharger / remplacer la base Lensfun"))
         self.download_button.clicked.connect(self.downloadRequested.emit)
         form.addRow(self.download_button)
         layout.addWidget(group)
+        layout.addStretch(1)
 
     def set_database(self, database):
         self.database = database
@@ -1990,6 +2507,7 @@ class OpticalPanel(QWidget):
                     break
         self.profile_combo.setCurrentIndex(index)
         self.profile_combo.setEnabled(bool(self.profiles))
+        self.profile_combo.lineEdit().setCursorPosition(0)      # show the start of the name
         self.profile_combo.blockSignals(False)
         self._updating_profiles = False
         profile = self._selected_profile()
@@ -2071,6 +2589,7 @@ class CrxViewer(QMainWindow):
     def __init__(self, initial_path=None):
         super().__init__()
         self.reader = None
+        self.hdr_reader = None      # merged view of the clip, when it alternates exposures
         self.current_index = 0
         self.current_raw = None
         self.current_raw_index = None
@@ -2081,9 +2600,17 @@ class CrxViewer(QMainWindow):
         self.executor = ThreadPoolExecutor(
             max_workers=_preview_worker_count(), thread_name_prefix="crx-preview"
         )
+        self.processes = PreviewProcesses(_preview_worker_count())
         self.pending: dict[tuple[int, int], Future] = {}
         self.errors = {}
-        self.cache = OrderedDict()
+        self.cache = {}             # finished previews, by frame
+        self.raws = {}              # decoded RAW frames, still good after a grade change
+        self.raw_revision = 0
+        self.cache_limit = CACHE_MIN_FRAMES
+        self.cache_shown = None
+        self.busy_until = 0.0
+        self.frame_times = [0.0]
+        self.play_origin = (0.0, 0)
         self.export_queue = queue.Queue()
         self.export_thread = None
         self.export_cancel_event = None
@@ -2092,6 +2619,9 @@ class CrxViewer(QMainWindow):
         self.export_running = False
         self.export_outcome_ready = False
         self.photo = None
+        self.gpu = None             # monitor drawn by the graphics card, once created
+        self.gpu_active = False     # and once it works
+        self.gpu_device = ""
         self.lut = None
         self.grade = GradeSettings()
         self.optics = OpticalCorrection()
@@ -2104,16 +2634,19 @@ class CrxViewer(QMainWindow):
             found = shutil.which("ffmpeg")
             self.ffmpeg_path = Path(found) if found else None
         self.setWindowTitle(tr("Lecteur CRX MLV — EOS RP"))
-        self.resize(1360, 850)
-        self.setMinimumSize(800, 560)
+        self.resize(1500, 880)
+        self.setMinimumSize(900, 560)
         self._build()
+        if load_setting("gpu", True):
+            self._create_gpu_view()
 
         self.decode_timer = QTimer(self)
-        self.decode_timer.setInterval(30)
+        self.decode_timer.setInterval(12)
         self.decode_timer.timeout.connect(self._poll)
         self.decode_timer.start()
         self.play_timer = QTimer(self)
-        self.play_timer.setSingleShot(True)
+        self.play_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.play_timer.setInterval(5)
         self.play_timer.timeout.connect(self.play_step)
         self.grade_timer = QTimer(self)
         self.grade_timer.setSingleShot(True)
@@ -2141,57 +2674,97 @@ class CrxViewer(QMainWindow):
         self.oidn_queue.put(text)
 
     def _build(self):
-        toolbar = QToolBar("Clip")
-        toolbar.setMovable(False)
-        self.addToolBar(toolbar)
-        open_action = QAction(tr("Ouvrir MLV…"), self)
-        open_action.setShortcut("Ctrl+O")
-        open_action.triggered.connect(self.open_dialog)
-        toolbar.addAction(open_action)
-        self.save_action = QAction(tr("Enregistrer l’aperçu…"), self)
-        self.save_action.triggered.connect(self.save_preview)
-        toolbar.addAction(self.save_action)
-        toolbar.addSeparator()
-        toolbar.addWidget(QLabel(tr("LUT : ")))
-        self.lut_button = QPushButton(tr("Charger .cube…"))
-        self.lut_button.clicked.connect(self.choose_lut)
-        toolbar.addWidget(self.lut_button)
-        self.lut_label = QLabel(tr("Aucune"))
-        self.lut_label.setMinimumWidth(90)
-        toolbar.addWidget(self.lut_label)
-        clear_lut = QPushButton(tr("Retirer"))
-        clear_lut.clicked.connect(self.clear_lut)
-        toolbar.addWidget(clear_lut)
-        toolbar.addSeparator()
-        self.defects_checkbox = QCheckBox(tr("Corriger les pixels morts/chauds"))
-        self.defects_checkbox.setChecked(True)
-        self.defects_checkbox.setToolTip(
-            tr("Remplace les photosites que le boîtier met à zéro (carte des pixels "
-            "défectueux du capteur) et les pixels chauds fixes du clip.")
+        """Editing-program layout: menus, viewer over its timeline, inspector on the right."""
+        self._build_menus()
+        self.inspector = QTabWidget()
+        self.inspector.setObjectName("pages")
+        self.inspector.setMinimumWidth(400)
+        self.inspector.tabBar().setExpanding(True)
+        self.inspector.tabBar().setDrawBase(False)
+        self.inspector.tabBar().setUsesScrollButtons(False)
+        self.clip_page = self._build_clip_page()
+        self.colour_page = self._build_colour_page()
+        self.lens_page = self._build_lens_page()
+        self.export_page = self._build_export_page()
+        for page, name in (
+            (self.clip_page, tr("Clip")), (self.colour_page, tr("Couleur")),
+            (self.lens_page, tr("Objectif")), (self.export_page, tr("Export")),
+        ):
+            self.inspector.addTab(page, name)
+        self.inspector.setCurrentWidget(self.colour_page)
+        self.wheel_guard = theme.WheelGuard(self)
+        self.wheel_guard.protect(self.inspector)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(3)
+        splitter.addWidget(self._build_viewer())
+        splitter.addWidget(self.inspector)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setCollapsible(0, False)
+        splitter.setCollapsible(1, False)
+        splitter.setSizes([1060, 440])
+        self.setCentralWidget(splitter)
+        self._show_ffmpeg_path()
+        self._show_clip_details()
+        self.statusBar().showMessage(
+            tr("Prêt — raccourcis : ← / →, espace, Ctrl+O")
         )
-        self.defects_checkbox.toggled.connect(self._defects_toggled)
-        toolbar.addWidget(self.defects_checkbox)
-        toolbar.addSeparator()
-        toolbar.addWidget(QLabel(tr("Codec : ")))
-        self.codec_combo = QComboBox()
-        self.codec_combo.addItems(("H.264 · 8-bit", "H.265 · 10-bit"))
-        toolbar.addWidget(self.codec_combo)
-        toolbar.addWidget(QLabel(tr("Encodeur : ")))
-        self.encoder_combo = QComboBox()
-        self.encoder_combo.addItems(
-            ("CPU (libx264/libx265)", "NVIDIA NVENC", "Intel Quick Sync")
+        self.image_label.installEventFilter(self)
+
+    def _build_menus(self):
+        def add(menu, text, slot, shortcut=None, checkable=False):
+            action = QAction(text, self)
+            action.setCheckable(checkable)
+            if shortcut:
+                action.setShortcut(shortcut)
+            action.triggered.connect(slot)
+            menu.addAction(action)
+            self.addAction(action)      # shortcuts keep working when the menu bar is hidden
+            return action
+
+        menu = self.menuBar().addMenu(tr("Fichier"))
+        add(menu, tr("Ouvrir un clip…"), lambda: self.open_dialog(), "Ctrl+O")
+        menu.addSeparator()
+        self.save_action = add(
+            menu, tr("Enregistrer l’image affichée…"), lambda: self.save_preview(), "Ctrl+S"
         )
-        toolbar.addWidget(self.encoder_combo)
-        self.export_button = QPushButton(tr("Exporter MP4…"))
-        self.export_button.clicked.connect(self._export_button_clicked)
-        toolbar.addWidget(self.export_button)
-        toolbar.addSeparator()
-        self.fullscreen_action = QAction(tr("Plein écran (F11)"), self)
-        self.fullscreen_action.setCheckable(True)
-        self.fullscreen_action.setShortcut("F11")
-        self.fullscreen_action.triggered.connect(self.toggle_fullscreen)
-        toolbar.addAction(self.fullscreen_action)
-        self.addAction(self.fullscreen_action)
+        add(menu, tr("Exporter la vidéo…"), lambda: self.show_page(self.export_page), "Ctrl+E")
+        menu.addSeparator()
+        add(menu, tr("Quitter"), lambda: self.close(), "Ctrl+Q")
+
+        menu = self.menuBar().addMenu(tr("Lecture"))
+        add(menu, tr("Lecture / pause"), lambda: self.toggle_play(), "Space")
+        menu.addSeparator()
+        add(menu, tr("Image précédente"), lambda: self.previous(), "Left")
+        add(menu, tr("Image suivante"), lambda: self.next(), "Right")
+        add(menu, tr("Début du clip"), lambda: self.show_frame(0), "Home")
+        add(menu, tr("Fin du clip"), lambda: self.show_last_frame(), "End")
+        menu.addSeparator()
+        self.background_action = add(
+            menu, tr("Préparer les images en arrière-plan"), lambda: None, checkable=True
+        )
+        self.background_action.setChecked(True)
+
+        menu = self.menuBar().addMenu(tr("Couleur"))
+        add(menu, tr("Pipette balance des blancs"), lambda: self.enable_white_balance_picker(), "Ctrl+B")
+        menu.addSeparator()
+        add(menu, tr("Charger une LUT…"), lambda: self.choose_lut(), "Ctrl+L")
+        add(menu, tr("Retirer la LUT"), lambda: self.clear_lut())
+        menu.addSeparator()
+        add(menu, tr("Réinitialiser tous les réglages"), lambda: self.grade_panel.reset())
+
+        menu = self.menuBar().addMenu(tr("Affichage"))
+        self.page_actions = [
+            add(menu, tr("Page Clip"), lambda: self.show_page(self.clip_page), "Ctrl+1"),
+            add(menu, tr("Page Couleur"), lambda: self.show_page(self.colour_page), "Ctrl+2"),
+            add(menu, tr("Page Objectif"), lambda: self.show_page(self.lens_page), "Ctrl+3"),
+            add(menu, tr("Page Export"), lambda: self.show_page(self.export_page), "Ctrl+4"),
+        ]
+        menu.addSeparator()
+        self.fullscreen_action = add(
+            menu, tr("Plein écran"), self.toggle_fullscreen, "F11", checkable=True
+        )
         self.exit_fullscreen_action = QAction(tr("Quitter le plein écran"), self)
         self.exit_fullscreen_action.setShortcut("Esc")
         self.exit_fullscreen_action.setShortcutContext(
@@ -2203,91 +2776,293 @@ class CrxViewer(QMainWindow):
         self.exit_fullscreen_action.setEnabled(False)
         self.addAction(self.exit_fullscreen_action)
 
-        ffmpeg_bar = QToolBar("FFmpeg")
-        ffmpeg_bar.setMovable(False)
-        self.addToolBar(ffmpeg_bar)
-        ffmpeg_action = QAction(tr("Choisir ffmpeg.exe…"), self)
-        ffmpeg_action.triggered.connect(self.choose_ffmpeg)
-        ffmpeg_bar.addAction(ffmpeg_action)
-        self.ffmpeg_label = QLabel(
-            str(self.ffmpeg_path) if self.ffmpeg_path else tr("FFmpeg non configuré")
-        )
-        ffmpeg_bar.addWidget(self.ffmpeg_label)
-        ffmpeg_bar.addSeparator()
-        ffmpeg_bar.addWidget(QLabel(tr("Langue : ")))
-        self.language_combo = QComboBox()
+        menu = self.menuBar().addMenu(tr("Préférences"))
+        languages = menu.addMenu(tr("Langue"))
+        group = QActionGroup(self)
         for code, name in LANGUAGES.items():
-            self.language_combo.addItem(name, code)
-        self.language_combo.setCurrentIndex(self.language_combo.findData(language()))
-        self.language_combo.currentIndexChanged.connect(self._language_changed)
-        ffmpeg_bar.addWidget(self.language_combo)
-
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        preview_panel = QWidget()
-        preview_layout = QVBoxLayout(preview_panel)
-        preview_layout.setContentsMargins(8, 8, 8, 8)
-        self.path_label = QLabel(tr("Aucun clip ouvert"))
-        self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        preview_layout.addWidget(self.path_label)
-        self.image_label = QLabel(tr("Ouvre un clip MLV CRX pour afficher une image."))
-        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image_label.setMinimumSize(400, 300)
-        self.image_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+            action = QAction(name, self)
+            action.setCheckable(True)
+            action.setChecked(code == language())
+            action.triggered.connect(lambda _checked, value=code: self._language_changed(value))
+            group.addAction(action)
+            languages.addAction(action)
+        self.gpu_action = add(
+            menu, tr("Aperçu calculé par la carte graphique"), self._gpu_toggled, checkable=True
         )
-        self.image_label.setStyleSheet("background: #15171a; color: #d7dce2;")
-        preview_layout.addWidget(self.image_label, 1)
+        self.gpu_action.setChecked(bool(load_setting("gpu", True)))
+        add(menu, tr("Choisir ffmpeg.exe…"), lambda: self.choose_ffmpeg())
+        add(menu, tr("Télécharger / remplacer la base Lensfun"), lambda: self.download_lensfun())
 
-        navigation = QHBoxLayout()
-        self.previous_button = QPushButton(tr("◀ Image précédente"))
-        self.previous_button.clicked.connect(self.previous)
-        navigation.addWidget(self.previous_button)
-        self.play_button = QPushButton(tr("Lire ▶"))
-        self.play_button.clicked.connect(self.toggle_play)
-        navigation.addWidget(self.play_button)
-        self.next_button = QPushButton(tr("Image suivante ▶"))
-        self.next_button.clicked.connect(self.next)
-        navigation.addWidget(self.next_button)
-        self.frame_label = QLabel("—")
-        self.frame_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        navigation.addWidget(self.frame_label, 1)
-        preview_layout.addLayout(navigation)
-        self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setRange(0, 0)
-        self.slider.valueChanged.connect(self.slider_changed)
-        preview_layout.addWidget(self.slider)
+    @staticmethod
+    def _page():
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        return page, layout
 
+    def _build_clip_page(self):
+        page, layout = self._page()
+        group = QGroupBox(tr("Informations"))
+        form = QFormLayout(group)
+        self.clip_details = {}
+        for key, label in (
+            ("file", tr("Fichier :")), ("format", tr("Format :")), ("duration", tr("Durée :")),
+            ("camera", tr("Appareil :")), ("lens", tr("Objectif :")),
+            ("settings", tr("Prise de vue :")),
+        ):
+            value = QLabel("—")
+            value.setWordWrap(True)
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.clip_details[key] = value
+            form.addRow(label, value)
+        layout.addWidget(group)
+
+        group = QGroupBox(tr("Traitement du RAW"))
+        rows = QVBoxLayout(group)
+        self.defects_checkbox = QCheckBox(tr("Corriger les pixels morts/chauds"))
+        self.defects_checkbox.setChecked(True)
+        self.defects_checkbox.setToolTip(
+            tr("Remplace les photosites que le boîtier met à zéro (carte des pixels "
+            "défectueux du capteur) et les pixels chauds fixes du clip.")
+        )
+        self.defects_checkbox.toggled.connect(self._defects_toggled)
+        rows.addWidget(self.defects_checkbox)
+        self.hdr_checkbox = QCheckBox(tr("Fusion HDR"))
+        self.hdr_checkbox.setEnabled(False)
+        self.hdr_checkbox.setToolTip(
+            tr("Clip filmé en RAW pendant le mode HDR movie : assemble chaque image normale "
+               "avec l’image sous-exposée qui la suit. La vidéo a deux fois moins d’images "
+               "(25p pour un capteur à 50 images/s).")
+        )
+        self.hdr_checkbox.toggled.connect(self._hdr_toggled)
+        rows.addWidget(self.hdr_checkbox)
+        layout.addWidget(group)
+        layout.addStretch(1)
+        return theme.scrolled(page)
+
+    def _build_colour_page(self):
+        page, layout = self._page()
+        layout.setContentsMargins(10, 4, 10, 10)
         self.grade_panel = GradePanel()
-        self.grade_panel.setMinimumWidth(390)
         self.grade_panel.gradeChanged.connect(self._grade_changed)
         self.grade_panel.pickWhiteBalance.connect(self.enable_white_balance_picker)
+        self.lut_label = QLabel(tr("Aucune"))
+        self.lut_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lut_button = QPushButton(tr("Charger…"))
+        self.lut_button.clicked.connect(self.choose_lut)
+        clear_lut = QPushButton(tr("Retirer"))
+        clear_lut.clicked.connect(self.clear_lut)
+        row = QHBoxLayout()
+        row.addWidget(self.lut_label, 1)
+        row.addWidget(self.lut_button)
+        row.addWidget(clear_lut)
+        self.grade_panel.output_form.addRow(tr("LUT : "), row)
+        layout.addWidget(self.grade_panel)
+        return page
+
+    def _build_lens_page(self):
+        page, layout = self._page()
         self.optics_panel = OpticalPanel()
         self.optics_panel.settingsChanged.connect(self._optics_changed)
         self.optics_panel.downloadRequested.connect(self.download_lensfun)
-        right_panel = QWidget()
-        right_layout = QVBoxLayout(right_panel)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.addWidget(self.optics_panel)
-        right_layout.addWidget(self.grade_panel, 1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(right_panel)
-        splitter.addWidget(preview_panel)
-        splitter.addWidget(scroll)
-        self.settings_scroll = scroll
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        self.setCentralWidget(splitter)
-        self.statusBar().showMessage(
-            tr("Prêt — raccourcis : ← / →, espace, Ctrl+O")
+        layout.addWidget(self.optics_panel)
+        return theme.scrolled(page)
+
+    def _build_export_page(self):
+        page, layout = self._page()
+        group = QGroupBox(tr("Format vidéo"))
+        form = QFormLayout(group)
+        self.codec_combo = QComboBox()
+        self.codec_combo.addItems(CODECS)
+        self.codec_combo.setToolTip(
+            tr("ProRes 422 HQ (.mov) est le plus confortable à étalonner dans DaVinci "
+               "Resolve ; il est toujours encodé par le processeur.")
         )
-        self.image_label.installEventFilter(self)
+        form.addRow(tr("Codec : "), self.codec_combo)
+        self.encoder_combo = QComboBox()
+        self.encoder_combo.addItems(
+            ("CPU (libx264/libx265)", "NVIDIA NVENC", "Intel Quick Sync")
+        )
+        form.addRow(tr("Encodeur : "), self.encoder_combo)
+        layout.addWidget(group)
+
+        group = QGroupBox(tr("Taille de l’image"))
+        form = QFormLayout(group)
+        self.size_combo = QComboBox()
+        self.size_combo.addItem(tr("Du clip"), False)
+        self.size_combo.addItem("4K", True)
+        self.size_combo.setToolTip(
+            tr("4K : vidéo agrandie à 3840 pixels de large, la hauteur suit le format du clip "
+               "(1920x800 donne 3840x1600). Utile pour YouTube ou un montage 4K ; "
+               "l’agrandissement n’ajoute pas de détail réel.")
+        )
+        self.size_combo.currentIndexChanged.connect(self._size_changed)
+        form.addRow(tr("Taille : "), self.size_combo)
+        self.upscale_sharpness_spin = QSpinBox()
+        self.upscale_sharpness_spin.setRange(0, 100)
+        self.upscale_sharpness_spin.setValue(UPSCALE_SHARPNESS)
+        self.upscale_sharpness_spin.setSuffix(" %")
+        self.upscale_sharpness_spin.setToolTip(
+            tr("Netteté ajoutée après l’agrandissement en 4K ; 0 pour aucune. "
+               "Elle n’apparaît pas dans l’aperçu.")
+        )
+        self.upscale_sharpness_spin.setEnabled(False)
+        form.addRow(tr("Netteté 4K : "), self.upscale_sharpness_spin)
+        self.output_size_label = QLabel("—")
+        self.output_size_label.setObjectName("hint")
+        form.addRow(tr("Vidéo exportée :"), self.output_size_label)
+        layout.addWidget(group)
+
+        self.export_button = QPushButton(tr("Exporter la vidéo…"))
+        self.export_button.setObjectName("primary")
+        self.export_button.clicked.connect(self._export_button_clicked)
+        layout.addWidget(self.export_button)
+        self.export_progress = QProgressBar()
+        self.export_progress.setVisible(False)
+        layout.addWidget(self.export_progress)
+        self.ffmpeg_label = QLabel()
+        self.ffmpeg_label.setObjectName("hint")
+        self.ffmpeg_label.setWordWrap(True)
+        layout.addWidget(self.ffmpeg_label)
+        layout.addStretch(1)
+        return theme.scrolled(page)
+
+    def _build_viewer(self):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(10, 8, 10, 8)
+        header = QHBoxLayout()
+        self.path_label = QLabel(tr("Aucun clip ouvert"))
+        self.path_label.setObjectName("clipName")
+        self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        header.addWidget(self.path_label)
+        self.frame_label = QLabel("—")
+        self.frame_label.setObjectName("hint")
+        self.frame_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.frame_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        header.addWidget(self.frame_label, 1)
+        layout.addLayout(header)
+        self.image_label = QLabel(tr("Ouvre un clip MLV CRX pour afficher une image."))
+        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_label.setMinimumSize(400, 260)
+        self.image_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+        self.image_label.setStyleSheet("background: #0d0e10; color: #9aa0a8;")
+        self.monitor = QStackedWidget()
+        self.monitor.addWidget(self.image_label)
+        layout.addWidget(self.monitor, 1)
+
+        transport = QGridLayout()
+        self.timecode_label = QLabel("00:00:00:00")
+        self.timecode_label.setObjectName("timecode")
+        self.timecode_label.setToolTip(tr("Position (heures:minutes:secondes:images)"))
+        transport.addWidget(self.timecode_label, 0, 0, Qt.AlignmentFlag.AlignLeft)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(4)
+
+        def button(icon, tip, slot, size=20):
+            widget = QPushButton()
+            widget.setObjectName("transport")
+            widget.setIcon(theme.transport_icon(icon))
+            widget.setIconSize(QSize(size, size))
+            widget.setToolTip(tip)
+            widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            widget.clicked.connect(lambda: slot())
+            buttons.addWidget(widget)
+            return widget
+
+        button("first", tr("Début du clip"), lambda: self.show_frame(0))
+        self.previous_button = button("previous", tr("Image précédente"), self.previous)
+        self.play_button = button("play", tr("Lecture / pause"), self.toggle_play, 28)
+        self.next_button = button("next", tr("Image suivante"), self.next)
+        button("last", tr("Fin du clip"), self.show_last_frame)
+        transport.addLayout(buttons, 0, 1)
+        self.duration_label = QLabel("00:00:00:00")
+        self.duration_label.setObjectName("duration")
+        self.duration_label.setToolTip(tr("Durée du clip"))
+        transport.addWidget(self.duration_label, 0, 2, Qt.AlignmentFlag.AlignRight)
+        transport.setColumnStretch(0, 1)
+        transport.setColumnStretch(2, 1)
+        layout.addLayout(transport)
+        self.slider = theme.Timeline()
+        self.slider.setToolTip(
+            tr("Trait vert : images déjà prêtes en mémoire, lues à pleine vitesse.")
+        )
+        self.slider.setRange(0, 0)
+        self.slider.valueChanged.connect(self.slider_changed)
+        layout.addWidget(self.slider)
+        return panel
+
+    def show_page(self, page):
+        if self.isFullScreen():
+            self.toggle_fullscreen(False)
+        self.inspector.setCurrentWidget(page)
+
+    def show_last_frame(self):
+        if self.reader:
+            self.show_frame(len(self.reader.frames) - 1)
+
+    def _show_play_state(self):
+        self.play_button.setIcon(theme.transport_icon("pause" if self.playing else "play"))
+
+    def _show_ffmpeg_path(self):
+        self.ffmpeg_label.setText(
+            f"FFmpeg : {self.ffmpeg_path}" if self.ffmpeg_path else tr("FFmpeg non configuré")
+        )
+
+    def _size_changed(self, _index=0):
+        self.upscale_sharpness_spin.setEnabled(bool(self.size_combo.currentData()))
+        if not self.reader:
+            self.output_size_label.setText("—")
+            return
+        width, height = self.reader.width & ~1, self.reader.height & ~1
+        if self.size_combo.currentData():
+            width, height = upscaled_size(width, height)
+        self.output_size_label.setText(
+            tr("{width}×{height} · {fps:g} images/s", width=width, height=height,
+               fps=round(self.reader.fps, 3))
+        )
+
+    def _show_clip_details(self):
+        """Clip page, timeline ruler and export size for the clip as it is read now."""
+        reader = self.reader
+        self._size_changed()
+        if not reader:
+            return
+        self.slider.set_fps(reader.fps)
+        self.cache_limit = _cache_frame_count(reader.width, reader.height)
+        if self.gpu_active:
+            self.gpu.set_look(self._gpu_look())
+        self.frame_times = [0.0]
+        for before, after in zip(reader.frames, reader.frames[1:]):
+            gap = (after.timestamp - before.timestamp) / 1_000_000
+            self.frame_times.append(self.frame_times[-1] + (gap if gap > 0 else 1 / reader.fps))
+        duration = theme.timecode(len(reader.frames), reader.fps)
+        self.duration_label.setText(duration)
+        settings = [f"{reader.focal_length:g} mm"] if reader.focal_length else []
+        if reader.aperture:
+            settings.append(f"f/{reader.aperture:g}")
+        if reader.focus_distance:
+            settings.append(f"{reader.focus_distance / 1000:.2f} m")
+        for key, text in (
+            ("file", reader.path.name),
+            ("format", tr("{width}×{height} · {fps:g} images/s", width=reader.width,
+                          height=reader.height, fps=round(reader.fps, 3))
+             + f" · RAW {reader.bpp} bits"),
+            ("duration", tr("{duration} ({count} images)", duration=duration,
+                            count=len(reader.frames))),
+            ("camera", reader.camera_name), ("lens", reader.lens_name),
+            ("settings", " · ".join(settings)),
+        ):
+            self.clip_details[key].setText(text or "—")
 
     def eventFilter(self, watched, event):
         if watched is self.image_label and event.type() == QEvent.Type.Resize:
             self._display_image()
         elif (
-            watched is self.image_label
+            watched in (self.image_label, self.gpu)
             and event.type() == QEvent.Type.MouseButtonPress
             and self.wb_picking
             and event.button() == Qt.MouseButton.LeftButton
@@ -2307,25 +3082,11 @@ class CrxViewer(QMainWindow):
             self.showNormal()
             if getattr(self, "_was_maximized_before_fullscreen", False):
                 self.showMaximized()
-        for toolbar in self.findChildren(QToolBar):
-            toolbar.setVisible(not enabled)
-        self.settings_scroll.setVisible(not enabled)
-        self.path_label.setVisible(not enabled)
+        for widget in (self.menuBar(), self.inspector, self.path_label, self.frame_label):
+            widget.setVisible(not enabled)
         self.statusBar().setVisible(not enabled)
         self.fullscreen_action.setChecked(enabled)
         self.exit_fullscreen_action.setEnabled(enabled)
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Left:
-            self.previous()
-        elif event.key() == Qt.Key.Key_Right:
-            self.next()
-        elif event.key() == Qt.Key.Key_Space:
-            self.toggle_play()
-        elif event.key() == Qt.Key.Key_Escape and self.isFullScreen():
-            self.toggle_fullscreen(False)
-        else:
-            super().keyPressEvent(event)
 
     def open_dialog(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -2348,14 +3109,21 @@ class CrxViewer(QMainWindow):
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, tr("Impossible d’ouvrir le clip"), str(error))
             return
+        hdr = detect_hdr(new_reader)
         self.executor.shutdown(wait=True, cancel_futures=True)
         self.pending.clear()
-        self.errors.clear()
-        self.cache.clear()
+        self._drop_frames(raws=True)
         if self.reader:
             self.reader.close()
-        self.reader = new_reader
+        self.hdr_reader = HdrMlv(new_reader, *hdr, CAMERA_GAINS) if hdr else None
+        self.reader = self.hdr_reader or new_reader
         self.reader.repair_defects = self.defects_checkbox.isChecked()
+        self.hdr_checkbox.blockSignals(True)
+        self.hdr_checkbox.setEnabled(hdr is not None)
+        self.hdr_checkbox.setChecked(hdr is not None)
+        self.hdr_checkbox.blockSignals(False)
+        if hdr and self.grade.output_profile == "rec709":
+            self.grade_panel.set_profile("rec709m")
         self.optics_panel.set_clip_metadata(
             self.reader.camera_name,
             self.reader.lens_name,
@@ -2375,6 +3143,7 @@ class CrxViewer(QMainWindow):
         self.slider.setValue(0)
         self.slider.blockSignals(False)
         self.path_label.setText(self.reader.path.name)
+        self._show_clip_details()
         self.show_frame(0)
 
     def show_frame(self, index):
@@ -2382,6 +3151,9 @@ class CrxViewer(QMainWindow):
             return
         index = max(0, min(int(index), len(self.reader.frames) - 1))
         self.current_index = index
+        self.play_origin = (time.perf_counter(), index)
+        if not self.playing:
+            self.busy_until = time.monotonic() + CACHE_IDLE_SECONDS
         if self.current_raw_index != index:
             self.current_raw = None
         if index in self.cache:
@@ -2394,38 +3166,208 @@ class CrxViewer(QMainWindow):
             )
             self._queue_decode(index)
 
-    @staticmethod
-    def _decode_preview(reader, index, lut, grade, optics):
-        raw, bits, encode_us = reader.decode(index)
-        preview = preview_bayer(raw, reader.black, reader.white, lut, grade, optics)
-        return (preview, bits, encode_us, raw.shape[1], raw.shape[0], raw)
+    def _create_gpu_view(self):
+        self.gpu_device = gpu_preview.probe()
+        if not self.gpu_device:
+            self.gpu_action.setChecked(False)
+            self.statusBar().showMessage(
+                tr("OpenGL 3.3 indisponible : l’aperçu reste calculé par le processeur.")
+            )
+            return
+        self.gpu = gpu_preview.GpuView()
+        self.gpu.setMinimumSize(self.image_label.minimumSize())
+        self.gpu.ready.connect(lambda: self._use_gpu(True))
+        self.gpu.failed.connect(self._gpu_failed, Qt.ConnectionType.QueuedConnection)
+        self.gpu.installEventFilter(self)
+        self.gpu_hint = QLabel(self.image_label.text(), self.gpu)
+        self.gpu_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.gpu_hint.setStyleSheet("background: transparent; color: #9aa0a8;")
+        self.gpu_hint.setVisible(self.reader is None)
+        QVBoxLayout(self.gpu).addWidget(self.gpu_hint)
+        self.monitor.addWidget(self.gpu)
+        self.monitor.setCurrentWidget(self.gpu)     # shown: the card is then set up
+
+    def _remove_gpu_view(self):
+        view, self.gpu = self.gpu, None
+        self._use_gpu(False)
+        if view:
+            view.release()
+            self.monitor.removeWidget(view)
+            view.deleteLater()
+
+    def _gpu_toggled(self, enabled):
+        try:
+            save_setting("gpu", bool(enabled))
+        except OSError:
+            pass                    # the choice still holds for this session
+        self.stop()
+        if enabled and self.gpu is None:
+            self._create_gpu_view()
+        elif not enabled:
+            self._remove_gpu_view()
+
+    def _gpu_failed(self, error):
+        self._remove_gpu_view()
+        self.gpu_action.setChecked(False)
+        self.statusBar().showMessage(tr(
+            "La carte graphique ne répond plus : l’aperçu repasse sur le processeur. {error}",
+            error=error,
+        ))
+
+    def _use_gpu(self, active):
+        self.gpu_active = active
+        self.monitor.setCurrentWidget(self.gpu if active else self.image_label)
+        self._drop_frames(raws=True)
+        self.current_raw = None
+        self.current_raw_index = None
+        if self.reader:
+            if active:
+                self.gpu.set_look(self._gpu_look())
+            self.show_frame(self.current_index)
+
+    def _gpu_look(self):
+        return gpu_look(self.reader, self.lut, self.grade, self.optics)
+
+    def _mosaic_key(self, grade):
+        """What the mosaics on the card depend on: the AI noise filter sees exposed light."""
+        if _oidn_quality(grade, preview=True) is None:
+            return None
+        return grade.noise_reduction, grade.exposure, grade.temperature, grade.tint
+
+    def _look_changed(self, same_mosaics):
+        """A picture setting changed: the card only draws again, the processor starts over."""
+        if self.gpu_active and self.reader:
+            self.gpu.set_look(self._gpu_look())
+            if same_mosaics:
+                self.busy_until = time.monotonic() + CACHE_IDLE_SECONDS
+                return
+        self._drop_frames()
+        self.grade_timer.start()
+
+    def _capacity(self):
+        """Number of frames that can be ready at the same time."""
+        if not self.gpu_active:
+            return self.cache_limit
+        pixels = self.reader.width * self.reader.height
+        if self._mosaic_key(self.grade) is not None:
+            return max(1, min(self.cache_limit, gpu_preview.VRAM_CACHE_BYTES // (4 * pixels)))
+        return self.cache_limit + gpu_preview.VRAM_CACHE_BYTES // (2 * pixels)
+
+    def _forget_frame(self, index):
+        self.raws.pop(index, None)
+        self.cache.pop(index, None)
+        if self.gpu_active:
+            self.gpu.drop(index)
+
+    def _farthest(self, frames):
+        """The frame that will be played last from here."""
+        count = len(self.reader.frames)
+        return max(frames, key=lambda i: (i - self.current_index) % count)
+
+    def _keep_on_card(self, index, result):
+        """Keep a frame on the graphics card, or in memory once the card is full."""
+        mosaic, bits, encode_us, width, height, raw = result
+        if mosaic is not None:
+            self._keep_frame(index, (raw, bits, encode_us))     # to denoise it again
+        while not self.gpu.keep(index, raw if mosaic is None else mosaic):
+            if mosaic is None and len(self.raws) < self.cache_limit:
+                self.raws[index] = (raw, bits, encode_us)
+                self.cache[index] = (raw, bits, encode_us, width, height, raw)
+                return
+            others = [i for i in self.cache if i != index]
+            if not others or self._farthest([*others, index]) == index:
+                if index == self.current_index:
+                    self.cache[index] = (
+                        raw if mosaic is None else mosaic, bits, encode_us, width, height, raw)
+                return
+            self._forget_frame(self._farthest(others))
+        if mosaic is None:
+            self.raws.pop(index, None)
+        self.cache[index] = (None, bits, encode_us, width, height, None)
 
     def _queue_decode(self, index):
         key = (index, self.render_revision)
         if key not in self.pending and index not in self.cache:
             self.pending[key] = self.executor.submit(
-                self._decode_preview, self.reader, index, self.lut, self.grade,
-                self.optics,
+                self.processes.preview, self.reader, self.raw_revision, index, self.lut,
+                self.grade, self.optics, self.raws.get(index), self.gpu_active,
             )
+            self.pending[key].raw_revision = self.raw_revision
+
+    def _drop_frames(self, raws=False):
+        """Forget the previews (a setting changed), and the RAW frames if they changed too."""
+        self.render_revision += 1
+        self.cache.clear()
+        self.errors.clear()
+        if self.gpu_active:
+            self.gpu.clear()
+        if raws:
+            self.raw_revision += 1
+            self.raws.clear()
+        for key, future in list(self.pending.items()):
+            if future.cancel():
+                del self.pending[key]
+        self.busy_until = time.monotonic() + CACHE_IDLE_SECONDS
+
+    def _keep_frame(self, index, decoded):
+        """Keep a decoded frame; without room, the one played last from here goes away."""
+        self.raws[index] = decoded
+        while len(self.raws) > self.cache_limit:
+            self._forget_frame(self._farthest(self.raws))
+
+    def _prepare_frames(self):
+        """Decode the frames to come: always while playing, else when the viewer is idle."""
+        if not self.reader:
+            return
+        workers = _preview_worker_count()
+        if self.playing:
+            # With a second ready ahead, leave most of the processor to a smooth display.
+            ahead = min(self.current_index + max(2, round(self.reader.fps)),
+                        len(self.reader.frames) - 1)
+            calm = all(i in self.cache for i in range(self.current_index, ahead + 1))
+            room = (max(1, workers // 4) if calm else 2 * workers) - len(self.pending)
+        elif (self.background_action.isChecked() and not self.export_running
+                and time.monotonic() > self.busy_until):
+            room = max(1, workers // 2) - len(self.pending)
+        else:
+            return
+        count = len(self.reader.frames)
+        # What fits in memory, from the playhead on, going round to the start of the clip.
+        for step in range(min(count, self._capacity())):
+            if room <= 0:
+                return
+            index = (self.current_index + step) % count
+            if (index in self.cache or index in self.errors
+                    or (index, self.render_revision) in self.pending):
+                continue
+            self._queue_decode(index)
+            room -= 1
 
     def _poll(self):
+        deadline = time.perf_counter() + POLL_SECONDS
         for key, future in list(self.pending.items()):
             if not future.done():
                 continue
+            if time.perf_counter() > deadline:
+                break               # the other frames wait: the display comes first
             del self.pending[key]
             index, revision = key
             if future.cancelled():
                 continue
             try:
-                preview, bits, encode_us, width, height, raw = future.result()
-                if revision != self.render_revision or self.reader is None:
+                result = future.result()
+                if future.raw_revision != self.raw_revision or self.reader is None:
                     continue
-                # The RAW stays with the cached preview so the WB picker works on any shown frame.
-                result = (preview, bits, encode_us, width, height, raw)
-                self.cache[index] = result
-                self.cache.move_to_end(index)
-                while len(self.cache) > 8:
-                    self.cache.popitem(last=False)
+                _, bits, encode_us, _, _, raw = result
+                if self.gpu_active and revision == self.render_revision:
+                    self._keep_on_card(index, result)
+                else:
+                    self._keep_frame(index, (raw, bits, encode_us))
+                    if revision != self.render_revision:
+                        continue
+                    if index in self.raws:
+                        self.cache[index] = result
+                result = self.cache.get(index, result)
                 if index == self.current_index:
                     self._show_result(index, result)
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
@@ -2433,6 +3375,8 @@ class CrxViewer(QMainWindow):
                     self.errors[index] = error
                     if index == self.current_index:
                         self._show_error(index, error)
+        self._prepare_frames()
+        self._show_cached_range()
         self._poll_export()
         self._poll_lensfun()
         try:
@@ -2441,21 +3385,18 @@ class CrxViewer(QMainWindow):
             pass
 
     def _grade_changed(self, grade):
+        if (grade.output_profile == "clog3" and self.grade.output_profile != "clog3"
+                and codec_bits(self.codec_combo.currentText()) < 10):
+            self.codec_combo.setCurrentText(CODEC_H265)  # log needs 10-bit
+        same_mosaics = self._mosaic_key(self.grade) == self._mosaic_key(grade)
         self.grade = grade
-        self.render_revision += 1
-        self.cache.clear()
-        self.errors.clear()
-        self.grade_timer.start()
+        self._look_changed(same_mosaics)
 
     def _optics_changed(self, optics):
         self.optics = optics
-        self.render_revision += 1
-        self.cache.clear()
-        self.errors.clear()
-        self.grade_timer.start()
+        self._look_changed(True)
 
-    def _language_changed(self, _index):
-        code = self.language_combo.currentData()
+    def _language_changed(self, code):
         try:
             save_language(code)
         except OSError as error:
@@ -2476,23 +3417,49 @@ class CrxViewer(QMainWindow):
             self.defects_checkbox.blockSignals(False)
             return
         self.reader.repair_defects = enabled
-        self.render_revision += 1
-        self.cache.clear()
-        self.errors.clear()
+        self._drop_frames(raws=True)
         self.current_raw = None
         self.current_raw_index = None
         self.show_frame(self.current_index)
 
+    def _hdr_toggled(self, enabled):
+        if not self.hdr_reader:
+            return
+        if self.export_thread and self.export_thread.is_alive():
+            self.hdr_checkbox.blockSignals(True)
+            self.hdr_checkbox.setChecked(self.reader is self.hdr_reader)
+            self.hdr_checkbox.blockSignals(False)
+            return
+        self.stop()
+        number = self.reader.frames[self.current_index].number
+        self.reader = self.hdr_reader if enabled else self.hdr_reader.source
+        index = min(
+            range(len(self.reader.frames)),
+            key=lambda i: abs(self.reader.frames[i].number - number),
+        )
+        self._drop_frames(raws=True)
+        self.current_raw = None
+        self.current_raw_index = None
+        self.current_index = index
+        self.slider.blockSignals(True)
+        self.slider.setRange(0, max(0, len(self.reader.frames) - 1))
+        self.slider.setValue(index)
+        self.slider.blockSignals(False)
+        self._show_clip_details()
+        self.show_frame(index)
+
     def _apply_current_grade(self):
         if not self.reader:
             return
-        if self.current_raw is not None and self.current_raw_index == self.current_index:
+        if (not self.gpu_active and self.current_raw is not None
+                and self.current_raw_index == self.current_index):
             bits, encode_us, width, height = self.current_meta
             preview = preview_bayer(
                 self.current_raw, self.reader.black, self.reader.white, self.lut,
-                self.grade, self.optics,
+                self.grade, self.optics, self.reader.headroom,
             )
             result = (preview, bits, encode_us, width, height, self.current_raw)
+            self._keep_frame(self.current_index, (self.current_raw, bits, encode_us))
             self.cache[self.current_index] = result
             self._show_result(self.current_index, result)
         else:
@@ -2566,34 +3533,57 @@ class CrxViewer(QMainWindow):
         self._grade_changed(self.grade)
         self.statusBar().showMessage(tr("LUT retirée."))
 
+    def _current_mosaic(self):
+        """The RAW frame on display, from memory or back from the graphics card."""
+        if self.current_raw_index != self.current_index:
+            return None
+        if self.current_raw is None and self.gpu_active and self.current_index in self.cache:
+            source = self.cache[self.current_index][0]
+            return self.gpu.read(self.current_index) if source is None else source
+        return self.current_raw
+
+    def _picture_rectangle(self):
+        """Where the frame is on the monitor: x, y, width, height."""
+        if self.gpu_active:
+            return self.gpu.picture_rectangle()
+        pixmap = self.image_label.pixmap()
+        if pixmap is None or pixmap.width() == 0 or pixmap.height() == 0:
+            return None
+        area = self.image_label.contentsRect()
+        return (
+            area.left() + (area.width() - pixmap.width()) / 2,
+            area.top() + (area.height() - pixmap.height()) / 2,
+            pixmap.width(), pixmap.height(),
+        )
+
     def enable_white_balance_picker(self):
-        if not self.reader or self.current_raw is None:
+        if not self.reader or self.current_raw_index != self.current_index:
             self.statusBar().showMessage(tr("Décoder une image avant d’utiliser la pipette WB."))
             return
         self.wb_picking = True
-        self.image_label.setCursor(Qt.CursorShape.CrossCursor)
+        self.monitor.setCursor(Qt.CursorShape.CrossCursor)
         self.statusBar().showMessage(tr("Clique sur une zone neutre de l’image pour régler la balance des blancs."))
 
     def _pick_white_balance(self, position):
         self.wb_picking = False
-        self.image_label.unsetCursor()
-        if self.current_raw is None or self.current_raw_index != self.current_index:
+        self.monitor.unsetCursor()
+        raw = self._current_mosaic()
+        if raw is None:
             self.statusBar().showMessage(tr("Image RAW indisponible pour la pipette WB."))
             return
-        pixmap = self.image_label.pixmap()
-        if pixmap is None or pixmap.width() == 0 or pixmap.height() == 0:
+        rectangle = self._picture_rectangle()
+        if rectangle is None:
             return
-        area = self.image_label.contentsRect()
-        display_left = area.left() + (area.width() - pixmap.width()) / 2
-        display_top = area.top() + (area.height() - pixmap.height()) / 2
-        x = (position.x() - display_left) / pixmap.width()
-        y = (position.y() - display_top) / pixmap.height()
+        left, top, width, height = rectangle
+        x = (position.x() - left) / width
+        y = (position.y() - top) / height
         if not 0 <= x <= 1 or not 0 <= y <= 1:
             self.statusBar().showMessage(tr("Clique dans l’image affichée."))
             return
         try:
             temperature, tint = estimate_white_balance(
-                self.current_raw, self.reader.black, x, y, white=self.reader.white
+                raw, self.reader.black, x, y,
+                white=self.reader.clip_white,
             )
         except ValueError as error:
             self.statusBar().showMessage(str(error))
@@ -2612,7 +3602,7 @@ class CrxViewer(QMainWindow):
         )
         if path:
             self.ffmpeg_path = Path(path)
-            self.ffmpeg_label.setText(str(self.ffmpeg_path))
+            self._show_ffmpeg_path()
 
     def export_dialog(self):
         if not self.reader:
@@ -2631,24 +3621,47 @@ class CrxViewer(QMainWindow):
             if not self.ffmpeg_path or not self.ffmpeg_path.is_file():
                 return
         codec = self.codec_combo.currentText()
-        suffix = "_H265.mp4" if codec.startswith("H.265") else "_H264.mp4"
+        log = self.grade.output_profile == "clog3"
+        if log and codec_bits(codec) < 10:
+            QMessageBox.warning(
+                self, tr("Canon Log 3"),
+                tr("Une courbe log en 8 bits fait apparaître des cassures dans les dégradés "
+                   "à l’étalonnage. Choisis H.265 10 bits ou ProRes 422 HQ."),
+            )
+            return
+        suffix = codec_suffix(codec)
+        extension = Path(suffix).suffix
+        if log:
+            suffix = "_CLog3" + suffix
+        if self.reader.headroom > 1.0:
+            suffix = "_HDR" + suffix
+        upscale = None
+        if self.size_combo.currentData():
+            upscale = self.upscale_sharpness_spin.value()
+            suffix = "_4K" + suffix
         initial = self.reader.path.with_name(self.reader.path.stem + suffix)
+        file_filter = (
+            tr("Vidéo QuickTime (*.mov)") if extension == ".mov" else tr("Vidéo MP4 (*.mp4)")
+        )
         output, _ = QFileDialog.getSaveFileName(
-            self, tr("Exporter la vidéo"), str(initial), tr("Vidéo MP4 (*.mp4)")
+            self, tr("Exporter la vidéo"), str(initial), file_filter
         )
         if not output:
             return
         if not Path(output).suffix:
-            output += ".mp4"
+            output += extension
         backend = self.encoder_combo.currentText()
         self.export_cancel_event = threading.Event()
         self.export_running = True
         self.export_outcome_ready = False
         args = (
             self.reader, self.ffmpeg_path, Path(output), codec, backend, self.lut,
-            self.grade, self.optics, self.export_cancel_event,
+            self.grade, self.optics, self.export_cancel_event, upscale,
         )
         self.export_button.setText(tr("Annuler l’export"))
+        self.export_progress.setRange(0, 0)
+        self.export_progress.setVisible(True)
+        self.show_page(self.export_page)
         self.export_button.setEnabled(True)
         self.statusBar().showMessage(tr("Préparation de l’export…"))
         self.export_thread = threading.Thread(
@@ -2680,7 +3693,8 @@ class CrxViewer(QMainWindow):
         self.statusBar().showMessage(tr("Annulation de l’export…"))
 
     def _export_worker(
-        self, reader, ffmpeg, output, codec, backend, lut, grade, optics, cancel_event
+        self, reader, ffmpeg, output, codec, backend, lut, grade, optics, cancel_event,
+        upscale=None,
     ):
         process = None
         log = tempfile.TemporaryFile()
@@ -2701,15 +3715,7 @@ class CrxViewer(QMainWindow):
                     tr("Impossible d’interroger FFmpeg : {error}", error=listed_stderr.strip())
                 )
             encoder_list = listed_stdout + listed_stderr
-            hevc = codec == "H.265 · 10-bit"
-            encoder = {
-                ("CPU (libx264/libx265)", False): "libx264",
-                ("CPU (libx264/libx265)", True): "libx265",
-                ("NVIDIA NVENC", False): "h264_nvenc",
-                ("NVIDIA NVENC", True): "hevc_nvenc",
-                ("Intel Quick Sync", False): "h264_qsv",
-                ("Intel Quick Sync", True): "hevc_qsv",
-            }[(backend, hevc)]
+            encoder = encoder_name(codec, backend)
             if not re.search(r"\b" + re.escape(encoder) + r"\b", encoder_list):
                 raise RuntimeError(tr("Cette version de FFmpeg ne contient pas l’encodeur {encoder}.", encoder=encoder))
             width, height = reader.width & ~1, reader.height & ~1
@@ -2721,7 +3727,8 @@ class CrxViewer(QMainWindow):
             temporary_output = Path(temporary_name)
             os.close(descriptor)
             command, encoder, _ = build_ffmpeg_command(
-                ffmpeg, temporary_output, width, height, reader.fps, codec, backend
+                ffmpeg, temporary_output, width, height, reader.fps, codec, backend,
+                log=grade is not None and grade.output_profile == "clog3", upscale=upscale,
             )
             process = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log
@@ -2731,7 +3738,7 @@ class CrxViewer(QMainWindow):
             if cancel_event.is_set():
                 raise ExportCancelled()
             frame_count = len(reader.frames)
-            output_bits = 10 if hevc else 8
+            output_bits = codec_bits(codec)
             with _prefetch_export_frames(
                 reader, cancel_event, lut, grade, optics, output_bits,
                 width, height,
@@ -2815,26 +3822,31 @@ class CrxViewer(QMainWindow):
                 self.statusBar().showMessage(
                     tr("Export : image {n}/{total} décodée et encodée…", n=event[1], total=event[2])
                 )
+                self.export_progress.setRange(0, event[2])
+                self.export_progress.setValue(event[1])
             elif event[0] == "done":
                 self.export_running = False
                 self.export_cancel_event = None
                 self.export_outcome_ready = False
                 self.export_button.setEnabled(True)
-                self.export_button.setText(tr("Exporter MP4…"))
+                self.export_button.setText(tr("Exporter la vidéo…"))
+                self.export_progress.setVisible(False)
                 self.statusBar().showMessage(tr("Export terminé : {path}", path=event[1]))
             elif event[0] == "cancelled":
                 self.export_running = False
                 self.export_cancel_event = None
                 self.export_outcome_ready = False
                 self.export_button.setEnabled(True)
-                self.export_button.setText(tr("Exporter MP4…"))
+                self.export_button.setText(tr("Exporter la vidéo…"))
+                self.export_progress.setVisible(False)
                 self.statusBar().showMessage(tr("Export annulé ; fichier partiel supprimé."))
             elif event[0] == "error":
                 self.export_running = False
                 self.export_cancel_event = None
                 self.export_outcome_ready = False
                 self.export_button.setEnabled(True)
-                self.export_button.setText(tr("Exporter MP4…"))
+                self.export_button.setText(tr("Exporter la vidéo…"))
+                self.export_progress.setVisible(False)
                 self.statusBar().showMessage(tr("Échec de l’export."))
                 QMessageBox.critical(self, tr("Export vidéo impossible"), event[1])
 
@@ -2843,19 +3855,30 @@ class CrxViewer(QMainWindow):
         self.current_raw = raw
         self.current_raw_index = index
         self.current_meta = (bits, encode_us, width, height)
-        self._display_image(preview)
+        if self.gpu_active:
+            self.gpu_hint.hide()
+            self.gpu.show_frame(index if preview is None else preview, width, height)
+        else:
+            self._display_image(preview)
         frame = self.reader.frames[index]
         seconds = (frame.timestamp - self.reader.frames[0].timestamp) / 1_000_000
         self.frame_label.setText(
             tr("Image {n}/{total} · n° {number} · {seconds:.3f} s · {width}×{height} · {bits} bits · CRX {crx_ms:.1f} ms", n=index + 1, total=len(self.reader.frames), number=frame.number, seconds=seconds, width=width, height=height, bits=bits, crx_ms=encode_us / 1000)
         )
         self.statusBar().showMessage(
+            tr("Aperçu en pleine résolution ({device}) — le clip original n’est pas modifié.",
+               device=self.gpu_device)
+            if self.gpu_active and not self.gpu.draft else
             tr("Aperçu rapide demi-résolution — le clip original n’est pas modifié.")
         )
         self._set_slider(index)
-        if self.playing:
-            self._prefetch()
-            self._schedule_play_step()
+        self.timecode_label.setText(theme.timecode(index, self.reader.fps))
+
+    def _show_cached_range(self):
+        shown = (self.render_revision, len(self.cache), min(self.cache, default=0))
+        if shown != self.cache_shown:
+            self.cache_shown = shown
+            self.slider.set_cached(self.cache)
 
     def _display_image(self, image=None):
         if image is not None:
@@ -2875,31 +3898,6 @@ class CrxViewer(QMainWindow):
         self.stop()
         QMessageBox.critical(self, tr("Erreur CRX"), str(error))
 
-    def _prefetch(self):
-        if not self.reader or not self.playing:
-            return
-        for index in range(
-            self.current_index + 1,
-            min(
-                self.current_index + 1 + PREVIEW_PREFETCH_FRAMES,
-                len(self.reader.frames),
-            ),
-        ):
-            self._queue_decode(index)
-
-    def _schedule_play_step(self):
-        if not self.reader or self.current_index >= len(self.reader.frames) - 1:
-            self.stop()
-            return
-        current = self.reader.frames[self.current_index]
-        following = self.reader.frames[self.current_index + 1]
-        elapsed = following.timestamp - current.timestamp
-        delay = (
-            max(1, round(elapsed / 1000))
-            if elapsed > 0 else max(1, round(1000 / self.reader.fps))
-        )
-        self.play_timer.start(delay)
-
     def slider_changed(self, value):
         if not self.reader or self.setting_slider:
             return
@@ -2910,7 +3908,7 @@ class CrxViewer(QMainWindow):
             self.slider_timer = QTimer(self)
             self.slider_timer.setSingleShot(True)
             self.slider_timer.timeout.connect(self._show_pending_slider_frame)
-        self.slider_timer.start(180)
+        self.slider_timer.start(90)
 
     def _show_pending_slider_frame(self):
         self.show_frame(int(self.pending_slider_value))
@@ -2935,30 +3933,58 @@ class CrxViewer(QMainWindow):
             self.stop()
             return
         self.playing = True
-        self.play_button.setText(tr("Pause ⏸"))
+        self._show_play_state()
         if self.current_index >= len(self.reader.frames) - 1:
-            self.current_index = 0
-            self.show_frame(self.current_index)
-        else:
-            self._prefetch()
-            self._schedule_play_step()
+            self.show_frame(0)
+        self.play_origin = (time.perf_counter(), self.current_index)
+        self._prepare_frames()
+        if self.gpu_active:
+            self.gpu.set_playing(1.0 / self.reader.fps)
+        self.play_timer.start()
 
     def play_step(self):
+        """Show the frame due now. Without it in memory, playback waits instead of skipping."""
         if not self.reader or not self.playing:
             self.stop()
             return
-        if self.current_index >= len(self.reader.frames) - 1:
+        last = len(self.reader.frames) - 1
+        if self.current_index >= last:
             self.stop()
             return
-        self.show_frame(self.current_index + 1)
+        now = time.perf_counter()
+        started, origin = self.play_origin
+        due = bisect_right(self.frame_times, self.frame_times[origin] + now - started + 0.002) - 1
+        if due <= self.current_index:
+            return
+        following = self.current_index + 1
+        if following in self.errors:
+            self.current_index = following
+            self._show_error(following, self.errors[following])
+            return
+        # A late screen refresh may skip a frame that is ready; a missing frame is waited for.
+        ready = self.current_index
+        while ready < due and ready + 1 in self.cache:
+            ready += 1
+        if ready == self.current_index or ready < due:
+            self.play_origin = (now, max(ready, self.current_index))
+            if ready == self.current_index:
+                # Due as soon as it is decoded.
+                gap = self.frame_times[following] - self.frame_times[self.current_index]
+                self.play_origin = (now - gap, self.current_index)
+                return
+        self.current_index = ready
+        self._show_result(ready, self.cache[ready])
 
     def stop(self):
         self.playing = False
         self.play_timer.stop()
-        self.play_button.setText(tr("Lire ▶"))
+        if self.gpu_active:
+            self.gpu.set_playing(0.0)
+        self._show_play_state()
 
     def save_preview(self):
-        if self.photo is None:
+        photo = self.gpu.image() if self.gpu_active else self.photo
+        if photo is None:
             QMessageBox.information(self, tr("Aperçu"), tr("Aucune image à enregistrer."))
             return
         path, _ = QFileDialog.getSaveFileName(
@@ -2967,7 +3993,7 @@ class CrxViewer(QMainWindow):
         if path:
             if not path.lower().endswith(".png"):
                 path += ".png"
-            if not self.photo.save(path, "PNG"):
+            if not photo.save(path, "PNG"):
                 QMessageBox.critical(self, tr("Enregistrement impossible"), path)
                 return
             self.statusBar().showMessage(tr("Aperçu PNG enregistré : {path}", path=path))
@@ -2984,6 +4010,10 @@ class CrxViewer(QMainWindow):
         self.decode_timer.stop()
         self.grade_timer.stop()
         self.executor.shutdown(wait=True, cancel_futures=True)
+        self.processes.close()
+        if self.gpu:
+            self.gpu_active = False
+            self.gpu.release()
         self.pending.clear()
         if self.reader:
             self.reader.close()
@@ -2991,8 +4021,10 @@ class CrxViewer(QMainWindow):
 
 
 def main():
+    # Must come before the application: it decides how the whole window is refreshed.
+    QSurfaceFormat.setDefaultFormat(gpu_preview.surface_format())
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
+    theme.apply_theme(app)
     initial_path = sys.argv[1] if len(sys.argv) > 1 else None
     viewer = CrxViewer(initial_path)
     viewer.show()

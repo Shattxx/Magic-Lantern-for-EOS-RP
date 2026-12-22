@@ -516,15 +516,9 @@ def _run_bands(height, rows, task):
         future.result()
 
 
-def apply_optical_correction(rgb, settings):
-    """Apply selected Lensfun corrections in linear RGB, in bounded row chunks."""
-    if not settings or not settings.enabled or settings.profile is None:
-        return rgb
+def _radial_correction(width, height, settings):
+    """radius in pixels -> (ratios of the 3 channels or None, vignetting gain or None)."""
     profile = settings.profile
-    image = np.asarray(rgb, dtype=np.float32)
-    height, width = image.shape[:2]
-    if width < 2 or height < 2:
-        return image.copy()
     focal = settings.focal_length or 1.0
     aperture = settings.aperture or 8.0
     distance = settings.focus_distance / 1000 if settings.focus_distance else 1000.0
@@ -547,11 +541,8 @@ def apply_optical_correction(rgb, settings):
         if settings.vignetting and available["vignetting"] else None
     )
     if distortion is None and tca is None and vignetting is None:
-        return image
+        return None
 
-    result = np.empty_like(image)
-    center_x = (width - 1) * 0.5
-    center_y = (height - 1) * 0.5
     image_diagonal = max(1.0, math.hypot(width, height))
     calibration_aspect = profile.aspect_ratio
     distortion_scale = (
@@ -559,57 +550,105 @@ def apply_optical_correction(rgb, settings):
         / (camera_crop * image_diagonal)
     )
     vignette_scale = 2.0 * profile.crop_factor / (camera_crop * image_diagonal)
-    columns = np.arange(width, dtype=np.float32)[None, :]
-    distortion_enabled = distortion is not None
-    chromatic_enabled = tca is not None
-    needs_resampling = distortion_enabled or chromatic_enabled
+    needs_resampling = distortion is not None or tca is not None
+    values = vignetting.value_map() if vignetting is not None else None
 
-    planes = (
-        [np.ascontiguousarray(image[:, :, channel]).reshape(-1) for channel in range(3)]
-        if needs_resampling else None
-    )
-    vignette_values = vignetting.value_map() if vignetting is not None else None
-
-    def band(top, bottom):
-        rows = np.arange(top, bottom, dtype=np.float32)[:, None]
-        dx = columns - center_x
-        dy = rows - center_y
-        radius = np.sqrt(dx * dx + dy * dy) * distortion_scale
-        if distortion_enabled:
-            base_ratio = _distortion_ratio(distortion, radius)
-        else:
-            base_ratio = 1.0
-        block = np.empty((bottom - top, width, 3), dtype=np.float32)
+    def correction(radius):
+        ratios = gain = None
         if needs_resampling:
-            for channel in range(3):
-                ratio = base_ratio
-                if chromatic_enabled and channel != 1:
-                    ratio = ratio * _tca_ratio(tca, channel, radius)
-                block[..., channel] = _sample_flat(
-                    planes[channel], width, height,
-                    center_x + dx * ratio,
-                    center_y + dy * ratio,
-                )
-        else:
-            block[:] = image[top:bottom]
-        if vignetting is not None:
-            values = vignette_values
-            vignette_radius = np.sqrt(dx * dx + dy * dy) * vignette_scale
-            radius2 = vignette_radius * vignette_radius
+            scaled = radius * distortion_scale
+            base = _distortion_ratio(distortion, scaled) if distortion is not None else 1.0
+            ratios = [
+                base * _tca_ratio(tca, channel, scaled)
+                if tca is not None and channel != 1 else base
+                for channel in range(3)
+            ]
+        if values is not None:
+            scaled = radius * vignette_scale
+            radius2 = scaled * scaled
             attenuation = (
                 1.0
                 + radius2
                 * (
                     values.get("k1", 0.0)
-                    + radius2
-                    * (
-                        values.get("k2", 0.0)
-                        + radius2 * values.get("k3", 0.0)
-                    )
+                    + radius2 * (values.get("k2", 0.0) + radius2 * values.get("k3", 0.0))
                 )
             )
-            block *= (1.0 / np.maximum(attenuation, 0.1))[..., None]
+            gain = 1.0 / np.maximum(attenuation, 0.1)
+        return ratios, gain
+
+    correction.resamples = needs_resampling
+    return correction
+
+
+def apply_optical_correction(rgb, settings):
+    """Apply selected Lensfun corrections in linear RGB, in bounded row chunks."""
+    if not settings or not settings.enabled or settings.profile is None:
+        return rgb
+    image = np.asarray(rgb, dtype=np.float32)
+    height, width = image.shape[:2]
+    if width < 2 or height < 2:
+        return image.copy()
+    correction = _radial_correction(width, height, settings)
+    if correction is None:
+        return image
+
+    result = np.empty_like(image)
+    center_x = (width - 1) * 0.5
+    center_y = (height - 1) * 0.5
+    columns = np.arange(width, dtype=np.float32)[None, :]
+    planes = (
+        [np.ascontiguousarray(image[:, :, channel]).reshape(-1) for channel in range(3)]
+        if correction.resamples else None
+    )
+
+    def band(top, bottom):
+        rows = np.arange(top, bottom, dtype=np.float32)[:, None]
+        dx = columns - center_x
+        dy = rows - center_y
+        ratios, gain = correction(np.sqrt(dx * dx + dy * dy))
+        block = np.empty((bottom - top, width, 3), dtype=np.float32)
+        if ratios is not None:
+            for channel in range(3):
+                block[..., channel] = _sample_flat(
+                    planes[channel], width, height,
+                    center_x + dx * ratios[channel],
+                    center_y + dy * ratios[channel],
+                )
+        else:
+            block[:] = image[top:bottom]
+        if gain is not None:
+            block *= gain[..., None]
         result[top:bottom] = block
 
     _run_bands(height, 64, band)
     return result
+
+
+RADIAL_TABLE_SIZE = 4096
+
+
+def radial_table(width, height, settings):
+    """The correction of apply_optical_correction for a graphics card, or None.
+
+    From the centre to the corner: position ratio of the red, green and blue channels, then
+    vignetting gain. Both use _radial_correction, so there is one set of formulas.
+    """
+    if (not settings or not settings.enabled or settings.profile is None
+            or width < 2 or height < 2):
+        return None
+    correction = _radial_correction(width, height, settings)
+    if correction is None:
+        return None
+    radius = np.linspace(
+        0.0, math.hypot((width - 1) * 0.5, (height - 1) * 0.5), RADIAL_TABLE_SIZE,
+        dtype=np.float32,
+    )
+    table = np.ones((RADIAL_TABLE_SIZE, 4), dtype=np.float32)
+    ratios, gain = correction(radius)
+    if ratios is not None:
+        for channel in range(3):
+            table[:, channel] = ratios[channel]
+    if gain is not None:
+        table[:, 3] = gain
+    return table
