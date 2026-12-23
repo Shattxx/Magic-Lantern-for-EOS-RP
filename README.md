@@ -4,6 +4,9 @@ Canon EOS RP, firmware 1.7.0 — experimental / expérimental
 
 Based on / basé sur [magiclantern_simplified](https://github.com/reticulatedpines/magiclantern_simplified) (original README / README d'origine : [README-magiclantern.md](README-magiclantern.md)). Download / téléchargement : [Releases](https://github.com/Shattxx/Magic-Lantern-for-EOS-RP/releases).
 
+**CRX viewer for Windows** — watch, grade and export the lossless RAW clips: [description](#crx-viewer-windows) · [download](https://github.com/Shattxx/Magic-Lantern-for-EOS-RP/releases/tag/crx-viewer-2)<br>
+**Lecteur CRX pour Windows** — regarder, étalonner et exporter les clips RAW lossless : [description](#lecteur-crx-windows) · [télécharger](https://github.com/Shattxx/Magic-Lantern-for-EOS-RP/releases/tag/crx-viewer-2)
+
 [English](#english) · [Français](#français)
 
 ---
@@ -68,8 +71,8 @@ bit-exact). Clips are written to `ML/Mddthhmm.MLV`.
     Trigger. Log in `ML/LOGS/RAWVnn.TXT`.
   - **Key log**: diagnostic, records every GUI event code for 20 s to `ML/LOGS/KEYS.TXT` (events still reach Canon).
 - On screen while recording: elapsed time, buffer fill (red from 50 %) and write rate in MB/s.
-- Editing software and MLV App cannot read lossless clips directly. To watch them, grade them and export MP4 on a
-  Windows PC, use the [CRX viewer](tools/crx-viewer/README.md) (ready-to-use package in the releases).
+- Editing software and MLV App cannot read lossless clips directly. To watch them, grade them and export them on a
+  Windows PC, use the [CRX viewer](#crx-viewer-windows).
 
 #### RAW rec test (RP)
 Developer test of the RAW capture chain (fixed length, not a recorder): Duration, Crop, Format, Compression, Sync,
@@ -95,6 +98,20 @@ Speeds up Canon's **H (high-speed) continuous drive** with the default *electron
 - **No menu flicker**: the ML menu is drawn under `BMP_LOCK` and the copy to the screen waits for a complete frame
   (the menu used to flicker, mostly when changing tabs).
 - **Global Draw** is removed: no overlay (zebras, focus peaking, histogram) is ported yet.
+
+### CRX viewer (Windows)
+
+A PC program for the lossless RAW clips (`.MLV`) of this port, laid out like a video editor, in English or French.
+**[Download CRX viewer 2](https://github.com/Shattxx/Magic-Lantern-for-EOS-RP/releases/tag/crx-viewer-2)** · [full guide](tools/crx-viewer/README.md)
+
+- **Playback** with a timeline; preview computed by the graphics card (any brand with OpenGL 3.3), or by the processor.
+- **Grading**: white balance, exposure, light, curve, HSL, toning, sharpening, `.cube` LUTs.
+- **Clean-up**: dead and hot pixel removal, Intel Open Image Denoise noise reduction, Lensfun lens correction.
+- **HDR merge** of clips recorded in RAW during Canon's HDR movie mode (50p → 25p, 2 EV more highlights).
+- **Export**: H.264, H.265 10-bit or ProRes 422 HQ, in Rec.709 or Canon Log 3 / Cinema Gamut, up to 4K (enlarged).
+
+Unzip it, install Python 3.10+ and run `py -m pip install PySide6 numpy`, then double-click `CRX-Viewer.bat`. FFmpeg is
+needed for the export.
 
 ---
 
@@ -163,8 +180,7 @@ lossless des CR3, identique au bit près). Les clips sont écrits dans `ML/Mddth
     événements arrivent toujours à Canon).
 - À l'écran pendant l'enregistrement : durée, remplissage de la mémoire tampon (rouge dès 50 %) et débit d'écriture en Mo/s.
 - Les logiciels de montage et MLV App ne lisent pas directement les clips lossless. Pour les regarder, les étalonner
-  et les exporter en MP4 sur un PC Windows, utilisez le [lecteur CRX](tools/crx-viewer/README.md) (paquet prêt à
-  l'emploi dans les releases).
+  et les exporter sur un PC Windows, utilisez le [lecteur CRX](#lecteur-crx-windows).
 
 #### RAW rec test (RP)
 Test développeur de la chaîne de capture RAW (durée fixe, ce n'est pas un enregistreur) : Duration, Crop, Format,
@@ -194,6 +210,21 @@ Accélère la **rafale H (rapide)** de Canon avec l'obturateur par défaut, *1er
 - **Menu sans clignotement** : le menu ML est dessiné sous `BMP_LOCK` et la copie vers l'écran attend une image
   complète (le menu clignotait, surtout au changement d'onglet).
 - **Global Draw** est retiré : aucun affichage (zébras, focus peaking, histogramme) n'est encore porté.
+
+### Lecteur CRX (Windows)
+
+Un programme PC pour les clips RAW lossless (`.MLV`) de ce portage, disposé comme un logiciel de montage, en français ou
+en anglais. **[Télécharger le lecteur CRX 2](https://github.com/Shattxx/Magic-Lantern-for-EOS-RP/releases/tag/crx-viewer-2)** · [notice complète](tools/crx-viewer/README.md#français)
+
+- **Lecture** avec timeline ; aperçu calculé par la carte graphique (toute marque avec OpenGL 3.3) ou par le processeur.
+- **Étalonnage** : balance des blancs, exposition, lumière, courbe, HSL, virage, netteté, LUT `.cube`.
+- **Nettoyage** : pixels morts et chauds, réduction du bruit Intel Open Image Denoise, correction optique Lensfun.
+- **Fusion HDR** des clips filmés en RAW pendant le mode HDR movie de Canon (50p → 25p, 2 EV de hautes lumières en plus).
+- **Export** : H.264, H.265 10 bits ou ProRes 422 HQ, en Rec.709 ou Canon Log 3 / Cinema Gamut, jusqu'en 4K (par
+  agrandissement).
+
+Décompressez-le, installez Python 3.10+ et lancez `py -m pip install PySide6 numpy`, puis double-cliquez sur
+`CRX-Viewer.bat`. FFmpeg est nécessaire pour l'export.
 
 ---
 
